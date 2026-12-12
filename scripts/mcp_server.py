@@ -1,0 +1,1154 @@
+# -*- coding: utf-8 -*-
+"""
+Zero-dependency stdio MCP Server for antigravity-dev-helper (SEP-1865 MCP App).
+
+Design red lines:
+  - Expose ONLY ONE entrypoint tool (`open_dev_handoff`) to the host/model so the
+    side pane (`aux_pane`) and sidebar (`global`) entrypoints work with minimal noise.
+  - Mark ALL internal data/mutation tools with `_meta.ui.visibility = ["app"]`
+    so the model never sees them (zero standing tool bloat).
+  - Never auto-send handoff text to any chat; rely on `app.updateModelContext()`
+    in conversation views and native OS clipboard (`copy_handoff`) as fallback.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT_DEFAULT = SCRIPT_DIR.parent
+if str(PLUGIN_ROOT_DEFAULT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT_DEFAULT))
+
+from cli import (  # noqa: E402
+    __version__,
+    chat_dehydrator,
+    env_probe,
+    handoff_builder,
+    pitfall_manager,
+    rolling_engine,
+    token_utils,
+)
+
+APP_URI = "ui://dev-handoff/panel.html"
+SERVER_INFO = {"name": "antigravity-dev-helper", "version": __version__}
+MAX_RECENT_WORKSPACES = 16
+PACK_ACCENTS = ("#60a5fa", "#34d399", "#a78bfa", "#f59e0b", "#38bdf8", "#f472b6")
+
+
+def _send(msg: Dict[str, Any]) -> None:
+    line = json.dumps(msg, ensure_ascii=False)
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def copy_text_to_clipboard(text: str) -> Tuple[bool, str]:
+    """
+    Write UTF-8 text to the OS clipboard reliably without flashing console windows.
+    - Windows: native Win32 CF_UNICODETEXT via ctypes (handles full Unicode & long text).
+    - macOS: pbcopy; Linux: wl-copy / xclip / xsel.
+    """
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+
+            user32.OpenClipboard.argtypes = [wintypes.HWND]
+            user32.OpenClipboard.restype = wintypes.BOOL
+            user32.EmptyClipboard.argtypes = []
+            user32.EmptyClipboard.restype = wintypes.BOOL
+            user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+            user32.SetClipboardData.restype = wintypes.HANDLE
+            user32.CloseClipboard.argtypes = []
+            user32.CloseClipboard.restype = wintypes.BOOL
+
+            kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+            kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalUnlock.restype = wintypes.BOOL
+            kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+            kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+            norm = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+            utf16_bytes = norm.encode("utf-16-le") + b"\x00\x00"
+
+            opened = False
+            for _ in range(5):
+                if user32.OpenClipboard(None):
+                    opened = True
+                    break
+                time.sleep(0.025)
+            if not opened:
+                raise OSError("OpenClipboard busy")
+
+            h_mem = None
+            try:
+                user32.EmptyClipboard()
+                h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(utf16_bytes))
+                if not h_mem:
+                    raise MemoryError("GlobalAlloc failed")
+                ptr = kernel32.GlobalLock(h_mem)
+                if not ptr:
+                    kernel32.GlobalFree(h_mem)
+                    h_mem = None
+                    raise MemoryError("GlobalLock failed")
+                try:
+                    ctypes.memmove(ptr, utf16_bytes, len(utf16_bytes))
+                finally:
+                    kernel32.GlobalUnlock(h_mem)
+                if not user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                    kernel32.GlobalFree(h_mem)
+                    h_mem = None
+                    raise OSError("SetClipboardData failed")
+                # Ownership transfers to OS once SetClipboardData succeeds
+                h_mem = None
+                return True, "win32"
+            finally:
+                user32.CloseClipboard()
+                if h_mem:
+                    kernel32.GlobalFree(h_mem)
+        except Exception as exc:
+            return False, f"win32_error: {exc}"
+
+    cmds = (
+        [["pbcopy"]]
+        if sys.platform == "darwin"
+        else [["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    )
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(cmd, input=(text or "").encode("utf-8"), check=True, timeout=3)
+            if proc.returncode == 0:
+                return True, cmd[0]
+        except Exception:
+            continue
+    return False, "no_clipboard_cmd"
+
+
+class DevHandoffServer:
+    def __init__(self, plugin_root: Path, data_dir: Path) -> None:
+        self.plugin_root = Path(plugin_root).resolve()
+        self.data_dir = Path(data_dir).resolve()
+        self.prefs_path = self.data_dir / "panel_prefs.json"
+
+    def _get_html_path(self) -> Path:
+        override = os.environ.get("DEV_HANDOFF_APP_HTML", "").strip()
+        if override:
+            p = Path(override)
+            if p.is_file():
+                return p
+        return self.plugin_root / "ui" / "handoff_app.html"
+
+    def _load_prefs(self) -> Dict[str, Any]:
+        default = {"last_workspace": "", "recent_workspaces": []}
+        if not self.prefs_path.is_file():
+            return default
+        try:
+            raw = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return default
+            recent = [str(x) for x in (raw.get("recent_workspaces") or []) if isinstance(x, str) and x.strip()]
+            return {
+                "last_workspace": str(raw.get("last_workspace") or "").strip(),
+                "recent_workspaces": recent[:MAX_RECENT_WORKSPACES],
+            }
+        except Exception:
+            return default
+
+    def _save_prefs(self, prefs: Dict[str, Any]) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        token_utils.atomic_write_text(
+            self.prefs_path,
+            json.dumps(prefs, ensure_ascii=False, indent=2) + "\n",
+        )
+
+    def _record_workspace(self, ws: Path) -> Dict[str, Any]:
+        ws_str = str(ws.resolve())
+        prefs = self._load_prefs()
+        recent = [p for p in prefs["recent_workspaces"] if os.path.normcase(p) != os.path.normcase(ws_str)]
+        recent.insert(0, ws_str)
+        prefs["last_workspace"] = ws_str
+        prefs["recent_workspaces"] = recent[:MAX_RECENT_WORKSPACES]
+        self._save_prefs(prefs)
+        return prefs
+
+    def _resolve_workspace(self, requested: Optional[str] = None) -> Optional[Path]:
+        if requested and str(requested).strip():
+            cand = Path(str(requested).strip()).expanduser()
+            if cand.is_dir():
+                return cand.resolve()
+            return None
+
+        prefs = self._load_prefs()
+        candidates: List[str] = []
+
+        if prefs.get("last_workspace"):
+            candidates.append(prefs["last_workspace"])
+        candidates.extend(prefs.get("recent_workspaces") or [])
+
+        for env_key in ("ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER", "INIT_CWD"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                candidates.append(val)
+
+        if (self.plugin_root / ".handoff").is_dir():
+            candidates.append(str(self.plugin_root))
+
+        for raw in candidates:
+            try:
+                p = Path(raw).expanduser()
+                if p.is_dir():
+                    return p.resolve()
+            except Exception:
+                continue
+        return None
+
+    def _uri_to_local_path(self, uri: str) -> Optional[Path]:
+        raw = str(uri or "").strip()
+        if not raw:
+            return None
+        if raw.lower().startswith("file://"):
+            parsed = urlparse(raw)
+            decoded = unquote(parsed.path or "")
+            if os.name == "nt" and len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
+                decoded = decoded[1:]
+            raw = decoded
+        try:
+            p = Path(raw).expanduser()
+            return p.resolve() if p.is_dir() else None
+        except Exception:
+            return None
+
+    def _pick_accent(self, key: str) -> str:
+        digest = hashlib.md5((key or "default").encode("utf-8", errors="ignore")).digest()
+        return PACK_ACCENTS[digest[0] % len(PACK_ACCENTS)]
+
+    def _resolve_conversation_title(
+        self,
+        state: Dict[str, Any],
+        ws: Path,
+        pb_summaries: Dict[str, Dict[str, Any]],
+    ) -> Tuple[str, str]:
+        cid = str(state.get("last_conv_id") or "").strip().lower()
+        if cid and cid in pb_summaries:
+            pb_title = (pb_summaries[cid].get("title") or "").strip()
+            if pb_title:
+                return pb_title, "pb"
+        saved_title = str(state.get("last_conv_title") or "").strip()
+        if saved_title:
+            return saved_title, "state"
+        cur_task = str((state.get("plan") or {}).get("current_task") or "").strip()
+        if cur_task:
+            return cur_task, "task"
+        cur_round = int(state.get("current_round", 0))
+        return f"{ws.name} · Round {cur_round}", "fallback"
+
+    def _discover_pack_workspaces(self, include_ws: Optional[Path] = None) -> List[Path]:
+        prefs = self._load_prefs()
+        raw_paths: List[Path] = []
+
+        def _try_add(p: Optional[Path], require_handoff: bool = False) -> None:
+            if p is None:
+                return
+            try:
+                rp = p.resolve()
+                if not rp.is_dir():
+                    return
+                if require_handoff:
+                    hdir = rp / ".handoff"
+                    if not ((hdir / "HANDOFF.md").is_file() or (hdir / "state.json").is_file()):
+                        return
+                raw_paths.append(rp)
+            except Exception:
+                return
+
+        if include_ws is not None:
+            _try_add(include_ws, require_handoff=False)
+
+        if prefs.get("last_workspace"):
+            _try_add(Path(prefs["last_workspace"]), require_handoff=False)
+        for rp in prefs.get("recent_workspaces") or []:
+            _try_add(Path(rp), require_handoff=False)
+
+        for env_key in ("ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER", "INIT_CWD"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                _try_add(Path(val), require_handoff=True)
+
+        projects_dir = chat_dehydrator.PROJECTS_DIR
+        if projects_dir.is_dir():
+            try:
+                for jf in projects_dir.glob("*.json"):
+                    try:
+                        data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    res_list = (data.get("projectResources") or {}).get("resources") or []
+                    if isinstance(res_list, list):
+                        for item in res_list:
+                            if isinstance(item, dict) and item.get("folderUri"):
+                                _try_add(self._uri_to_local_path(item["folderUri"]), require_handoff=True)
+            except Exception:
+                pass
+
+        plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
+        if plugins_dir.is_dir():
+            try:
+                for child in plugins_dir.iterdir():
+                    if child.is_dir():
+                        _try_add(child, require_handoff=True)
+            except Exception:
+                pass
+
+        _try_add(self.plugin_root, require_handoff=True)
+
+        deduped: List[Path] = []
+        seen = set()
+        for p in raw_paths:
+            key = os.path.normcase(str(p))
+            if key not in seen:
+                seen.add(key)
+                deduped.append(p)
+        return deduped
+
+    def _quick_git_head(self, ws: Path) -> Tuple[str, str]:
+        if not (ws / ".git").exists():
+            return "", ""
+        ok_b, branch = env_probe._run_git(ws, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=1.5)
+        ok_h, head = env_probe._run_git(ws, ["rev-parse", "--short", "HEAD"], timeout=1.5)
+        return (branch if ok_b else ""), (head if ok_h else "")
+
+    def _build_pack_card(self, ws: Path, pb_summaries: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        hdir = rolling_engine.handoff_dir(ws)
+        handoff_file = hdir / "HANDOFF.md"
+        state_file = hdir / "state.json"
+        handoff_exists = handoff_file.is_file()
+        state_exists = state_file.is_file()
+        state = rolling_engine.load_state(ws) if state_exists else rolling_engine.default_state(ws)
+
+        handoff_md = ""
+        mtime = int(state.get("updated_at", 0) or 0)
+        if handoff_exists:
+            try:
+                handoff_md = handoff_file.read_text(encoding="utf-8", errors="replace")
+                mtime = max(mtime, int(handoff_file.stat().st_mtime))
+            except Exception:
+                pass
+        elif state_exists:
+            try:
+                mtime = max(mtime, int(state_file.stat().st_mtime))
+            except Exception:
+                pass
+
+        total_tokens = token_utils.estimate_tokens(handoff_md) if handoff_md else 0
+        max_tokens = handoff_builder.DEFAULT_MAX_TOKENS
+        token_pct = int(round((total_tokens / max_tokens) * 100)) if max_tokens > 0 else 0
+
+        conv_title, conv_source = self._resolve_conversation_title(state, ws, pb_summaries)
+        pitfalls = list(state.get("pitfalls") or [])
+        global_cnt = sum(1 for p in pitfalls if p.get("scope") == "global")
+        pinned_cnt = sum(1 for p in pitfalls if p.get("pinned"))
+        branch, head = self._quick_git_head(ws)
+        cur_task = str((state.get("plan") or {}).get("current_task") or "").strip()
+
+        return {
+            "id": str(ws),
+            "workspace_root": str(ws),
+            "workspace_name": ws.name or str(ws),
+            "conversation_id": str(state.get("last_conv_id") or "").strip().lower(),
+            "conversation_title": conv_title,
+            "conversation_title_source": conv_source,
+            "current_round": int(state.get("current_round", 0)),
+            "updated_at": mtime,
+            "handoff_exists": handoff_exists,
+            "state_exists": state_exists,
+            "total_tokens_est": total_tokens,
+            "max_tokens": max_tokens,
+            "token_pct": token_pct,
+            "within_budget": total_tokens <= max_tokens,
+            "git_branch": branch,
+            "git_head": head,
+            "current_task": cur_task,
+            "pitfall_total": len(pitfalls),
+            "pitfall_global": global_cnt,
+            "pitfall_pinned": pinned_cnt,
+            "accent": self._pick_accent(ws.name or str(ws)),
+        }
+
+    def _build_pack_list(self, include_ws: Optional[Path] = None) -> List[Dict[str, Any]]:
+        try:
+            pb_summaries = chat_dehydrator.load_pb_summaries()
+        except Exception:
+            pb_summaries = {}
+        workspaces = self._discover_pack_workspaces(include_ws=include_ws)
+        cards = [self._build_pack_card(ws, pb_summaries) for ws in workspaces]
+        cards.sort(key=lambda c: (1 if c["handoff_exists"] else 0, c["updated_at"]), reverse=True)
+        return cards
+
+    def _list_archives(self, ws: Path) -> List[Dict[str, Any]]:
+        arch_dir = rolling_engine.handoff_dir(ws) / "archive"
+        if not arch_dir.is_dir():
+            return []
+        entries: List[Dict[str, Any]] = []
+        for fp in sorted(arch_dir.iterdir(), key=lambda p: p.name.lower(), reverse=True):
+            if not fp.is_file() or fp.suffix.lower() not in (".md", ".txt", ".json"):
+                continue
+            try:
+                st = fp.stat()
+                entries.append({
+                    "name": fp.name,
+                    "size_bytes": st.st_size,
+                    "updated_at": int(st.st_mtime),
+                    "kind": "pitfalls" if fp.name == "pitfalls_archive.md" else "round",
+                })
+            except Exception:
+                continue
+        return entries
+
+    def _build_dashboard(self, ws: Optional[Path]) -> Dict[str, Any]:
+        prefs = self._load_prefs()
+        recent_clean: List[Dict[str, Any]] = []
+        seen_norm = set()
+        raw_recent = list(prefs.get("recent_workspaces") or [])
+        if ws is not None:
+            raw_recent.insert(0, str(ws))
+        elif (self.plugin_root / ".handoff").is_dir():
+            raw_recent.append(str(self.plugin_root))
+
+        for raw in raw_recent:
+            norm_k = os.path.normcase(raw)
+            if norm_k in seen_norm:
+                continue
+            seen_norm.add(norm_k)
+            p = Path(raw)
+            if p.is_dir():
+                recent_clean.append({
+                    "path": str(p.resolve()),
+                    "name": p.name or str(p),
+                    "has_handoff": (p / ".handoff" / "HANDOFF.md").is_file() or (p / ".handoff" / "state.json").is_file(),
+                })
+
+        if ws is None:
+            return {
+                "workspace_root": "",
+                "workspace_name": "",
+                "conversation_id": "",
+                "conversation_title": "",
+                "has_workspace": False,
+                "handoff_exists": False,
+                "state_exists": False,
+                "handoff_path": "",
+                "handoff_markdown": "",
+                "current_round": 0,
+                "updated_at": 0,
+                "total_tokens_est": 0,
+                "max_tokens": handoff_builder.DEFAULT_MAX_TOKENS,
+                "within_budget": True,
+                "git": {"is_git_repo": False, "branch": "", "head_commit": "", "dirty_count": 0},
+                "stack": [],
+                "plan": {"completed": [], "current_task": "", "next_steps": []},
+                "pitfalls": [],
+                "pitfall_stats": {"active": 0, "sleeping": 0, "global_count": 0, "global_cap": pitfall_manager.MAX_GLOBAL_PITFALLS},
+                "archives": [],
+                "recent_workspaces": recent_clean[:MAX_RECENT_WORKSPACES],
+                "packs": self._build_pack_list(include_ws=None),
+            }
+
+        hdir = rolling_engine.handoff_dir(ws)
+        state_file = hdir / "state.json"
+        handoff_file = hdir / "HANDOFF.md"
+        state_exists = state_file.is_file()
+        handoff_exists = handoff_file.is_file()
+
+        state = rolling_engine.load_state(ws)
+        probe_data = env_probe.probe_workspace(ws)
+        cur_round = int(state.get("current_round", 0))
+        try:
+            pb_summaries = chat_dehydrator.load_pb_summaries()
+        except Exception:
+            pb_summaries = {}
+        conv_title, _ = self._resolve_conversation_title(state, ws, pb_summaries)
+
+        handoff_md = ""
+        if handoff_exists:
+            try:
+                handoff_md = handoff_file.read_text(encoding="utf-8")
+            except Exception:
+                handoff_md = ""
+
+        total_tokens = token_utils.estimate_tokens(handoff_md) if handoff_md else 0
+
+        focus_paths = [f["path"] for f in (state.get("focus_files") or []) if isinstance(f, dict) and f.get("path")]
+        targets = focus_paths + list(probe_data.get("changed_files") or [])
+        all_pitfalls = list(state.get("pitfalls") or [])
+        active_list, sleeping_count = pitfall_manager.select_active_pitfalls(all_pitfalls, targets)
+        active_ids = {p.get("id") for p in active_list}
+
+        enriched_pitfalls: List[Dict[str, Any]] = []
+        global_count = 0
+        for p in all_pitfalls:
+            scope = p.get("scope", "file")
+            if scope == "global":
+                global_count += 1
+            last_act = int(p.get("last_active_round", cur_round))
+            inactive = max(0, cur_round - last_act) if cur_round > 0 else 0
+            ttl_rem = None if p.get("pinned") else max(0, pitfall_manager.DEFAULT_TTL_ROUNDS - inactive)
+            enriched_pitfalls.append({
+                "id": p.get("id", ""),
+                "scope": scope,
+                "files": list(p.get("files") or []),
+                "rule": p.get("rule", ""),
+                "pinned": bool(p.get("pinned", False)),
+                "created_round": int(p.get("created_round", 0)),
+                "last_active_round": last_act,
+                "status": "active" if p.get("id") in active_ids else "sleeping",
+                "inactive_rounds": inactive,
+                "ttl_remaining": ttl_rem,
+            })
+
+        enriched_pitfalls.sort(
+            key=lambda x: (
+                0 if x["status"] == "active" else 1,
+                0 if x["scope"] == "global" else 1,
+                0 if x["pinned"] else 1,
+                x["id"],
+            )
+        )
+
+        git_info = probe_data.get("git") or {}
+        return {
+            "workspace_root": str(ws),
+            "workspace_name": ws.name or str(ws),
+            "conversation_id": str(state.get("last_conv_id") or "").strip().lower(),
+            "conversation_title": conv_title,
+            "has_workspace": True,
+            "handoff_exists": handoff_exists,
+            "state_exists": state_exists,
+            "handoff_path": str(handoff_file),
+            "handoff_markdown": handoff_md,
+            "current_round": cur_round,
+            "updated_at": int(state.get("updated_at", 0)),
+            "total_tokens_est": total_tokens,
+            "max_tokens": handoff_builder.DEFAULT_MAX_TOKENS,
+            "within_budget": total_tokens <= handoff_builder.DEFAULT_MAX_TOKENS,
+            "git": {
+                "is_git_repo": bool(git_info.get("is_git_repo")),
+                "branch": git_info.get("branch", ""),
+                "head_commit": git_info.get("head_commit", ""),
+                "dirty_count": int(git_info.get("status_total", 0)),
+            },
+            "stack": list((probe_data.get("tech_stack") or {}).get("stacks") or []),
+            "plan": state.get("plan") or {"completed": [], "current_task": "", "next_steps": []},
+            "pitfalls": enriched_pitfalls,
+            "pitfall_stats": {
+                "active": len(active_list),
+                "sleeping": sleeping_count,
+                "global_count": global_count,
+                "global_cap": pitfall_manager.MAX_GLOBAL_PITFALLS,
+            },
+            "archives": self._list_archives(ws),
+            "recent_workspaces": recent_clean[:MAX_RECENT_WORKSPACES],
+            "packs": self._build_pack_list(include_ws=ws),
+        }
+
+    def _rerender_workspace(self, ws: Path, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        st = state if state is not None else rolling_engine.load_state(ws)
+        probe_data = env_probe.probe_workspace(ws)
+        focus_paths = [f["path"] for f in (st.get("focus_files") or []) if isinstance(f, dict) and f.get("path")]
+        targets = focus_paths + list(probe_data.get("changed_files") or [])
+        active_pitfalls, sleeping_cnt = pitfall_manager.select_active_pitfalls(st.get("pitfalls") or [], targets)
+        built = handoff_builder.build_handoff_markdown(
+            state=st,
+            probe_data=probe_data,
+            active_pitfalls=active_pitfalls,
+            sleeping_pitfalls_count=sleeping_cnt,
+            workspace_root=ws,
+        )
+        handoff_builder.write_handoff_file(ws, built["markdown"])
+        return built
+
+    # ---- MCP Tool Handlers ----
+
+    def tool_open_dev_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        req_ws = args.get("workspace")
+        ws = self._resolve_workspace(req_ws)
+        if ws is not None and req_ws:
+            self._record_workspace(ws)
+        dash = self._build_dashboard(ws)
+        pack_cnt = len(dash.get("packs") or [])
+        if dash["has_workspace"]:
+            summary = (
+                f"Dev Handoff 面板已就绪（共发现 {pack_cnt} 个交接包；当前：{dash['workspace_name']} · "
+                f"Round {dash['current_round']} · ~{dash['total_tokens_est']} / {dash['max_tokens']} tokens）。"
+            )
+        else:
+            summary = f"Dev Handoff 面板已就绪（共发现 {pack_cnt} 个交接包）。"
+        return {
+            "content": [{"type": "text", "text": summary}],
+            "structuredContent": dash,
+        }
+
+    def tool_list_packs(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        packs = self._build_pack_list()
+        return {
+            "content": [{"type": "text", "text": f"found {len(packs)} handoff packs"}],
+            "structuredContent": {"packs": packs},
+        }
+
+    def tool_get_dashboard(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        dash = self._build_dashboard(ws)
+        return {
+            "content": [{"type": "text", "text": "ok"}],
+            "structuredContent": dash,
+        }
+
+    def tool_set_workspace(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        raw = str(args.get("workspace") or "").strip()
+        if not raw:
+            return {"isError": True, "content": [{"type": "text", "text": "请输入有效的工作区目录路径。"}]}
+        cand = Path(raw).expanduser()
+        if not cand.is_dir():
+            return {"isError": True, "content": [{"type": "text", "text": f"目录不存在：{raw}"}]}
+        ws = cand.resolve()
+        self._record_workspace(ws)
+        dash = self._build_dashboard(ws)
+        return {
+            "content": [{"type": "text", "text": f"已切换到工作区：{ws}"}],
+            "structuredContent": dash,
+        }
+
+    def tool_save_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+        markdown = args.get("markdown")
+        if not isinstance(markdown, str):
+            return {"isError": True, "content": [{"type": "text", "text": "markdown 内容无效。"}]}
+        out_path = handoff_builder.write_handoff_file(ws, markdown)
+        self._record_workspace(ws)
+        dash = self._build_dashboard(ws)
+        return {
+            "content": [{"type": "text", "text": f"已保存 {out_path}（~{dash['total_tokens_est']} tokens）"}],
+            "structuredContent": dash,
+        }
+
+    def tool_rerender_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+        built = self._rerender_workspace(ws)
+        dash = self._build_dashboard(ws)
+        dash["trim_applied"] = built.get("trim_applied", "none")
+        return {
+            "content": [{"type": "text", "text": f"已按最新 Git/State 重渲 HANDOFF.md（~{built['total_tokens_est']} tokens）"}],
+            "structuredContent": dash,
+        }
+
+    def tool_mutate_pitfall(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+
+        action = str(args.get("action") or "").strip().lower()
+        auto_render = bool(args.get("auto_render", True))
+        state = rolling_engine.load_state(ws)
+        pitfalls = list(state.get("pitfalls") or [])
+        cur_round = max(1, int(state.get("current_round", 1)))
+        notice = ""
+
+        if action == "toggle_pin":
+            pid = str(args.get("id") or "").strip()
+            found = None
+            for p in pitfalls:
+                if p.get("id") == pid:
+                    p["pinned"] = not bool(p.get("pinned", False))
+                    found = p
+                    break
+            if found is None:
+                return {"isError": True, "content": [{"type": "text", "text": f"未找到避坑条目：{pid}"}]}
+            state["pitfalls"] = pitfalls
+            rolling_engine.save_state(ws, state)
+            notice = f"{pid} 已{'置顶 Pin（永不过期）' if found['pinned'] else '取消 Pin'}"
+
+        elif action == "add":
+            scope = str(args.get("scope") or "file").strip().lower()
+            if scope not in ("global", "file"):
+                scope = "file"
+            rule = str(args.get("rule") or "").strip()
+            if not rule:
+                return {"isError": True, "content": [{"type": "text", "text": "避坑规则内容不能为空。"}]}
+            raw_files = args.get("files") or []
+            if isinstance(raw_files, str):
+                raw_files = [x.strip() for x in raw_files.replace("，", ",").split(",") if x.strip()]
+            norm_files = [token_utils.normalize_rel_path(str(f), ws) for f in raw_files if str(f).strip()]
+            if scope == "file" and not norm_files:
+                return {"isError": True, "content": [{"type": "text", "text": "file 级避坑必须指定至少一个相对路径或目录前缀。"}]}
+
+            updated, _, archived, _ = pitfall_manager.apply_pitfall_ops(
+                existing=pitfalls,
+                pitfall_ops={"add": [{"scope": scope, "files": norm_files, "rule": rule}]},
+                current_round=cur_round,
+                changed_and_focus_files=norm_files,
+                ttl_rounds=999999,
+            )
+            if args.get("pinned") and updated:
+                target_key = pitfall_manager._norm_rule_key(rule)
+                for p in reversed(updated):
+                    if pitfall_manager._norm_rule_key(p.get("rule", "")) == target_key:
+                        p["pinned"] = True
+                        break
+            state["pitfalls"] = updated
+            if state.get("current_round", 0) == 0:
+                state["current_round"] = 1
+            rolling_engine.save_state(ws, state)
+            if archived:
+                pitfall_manager.append_pitfalls_archive(
+                    rolling_engine.handoff_dir(ws) / "archive" / "pitfalls_archive.md",
+                    archived,
+                    cur_round,
+                )
+            notice = f"已添加 {scope} 避坑规则" + (f"（同时归档 {len(archived)} 条超限规则）" if archived else "")
+
+        elif action == "archive":
+            pid = str(args.get("id") or "").strip()
+            reason = str(args.get("reason") or "Manual panel archive").strip()
+            updated, _, archived, _ = pitfall_manager.apply_pitfall_ops(
+                existing=pitfalls,
+                pitfall_ops={"retire": [{"id": pid, "reason": reason}]},
+                current_round=cur_round,
+                changed_and_focus_files=[],
+                ttl_rounds=999999,
+                allow_retire_pinned=True,
+            )
+            if not archived:
+                return {"isError": True, "content": [{"type": "text", "text": f"未找到可归档的避坑条目：{pid}"}]}
+            state["pitfalls"] = updated
+            rolling_engine.save_state(ws, state)
+            pitfall_manager.append_pitfalls_archive(
+                rolling_engine.handoff_dir(ws) / "archive" / "pitfalls_archive.md",
+                archived,
+                cur_round,
+            )
+            notice = f"已将 {pid} 归档至 pitfalls_archive.md"
+
+        else:
+            return {"isError": True, "content": [{"type": "text", "text": f"不支持的避坑操作：{action}"}]}
+
+        if auto_render and (rolling_engine.handoff_dir(ws) / "HANDOFF.md").is_file():
+            self._rerender_workspace(ws, state=state)
+
+        dash = self._build_dashboard(ws)
+        dash["notice"] = notice
+        return {
+            "content": [{"type": "text", "text": notice}],
+            "structuredContent": dash,
+        }
+
+    def tool_copy_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        text = args.get("text")
+        if not isinstance(text, str) or not text.strip():
+            ws = self._resolve_workspace(args.get("workspace"))
+            if ws is None:
+                return {"isError": True, "content": [{"type": "text", "text": "没有可复制的交接包内容。"}]}
+            hf = rolling_engine.handoff_dir(ws) / "HANDOFF.md"
+            if not hf.is_file():
+                return {"isError": True, "content": [{"type": "text", "text": "当前工作区尚未生成 HANDOFF.md。"}]}
+            text = hf.read_text(encoding="utf-8")
+
+        copied, method = copy_text_to_clipboard(text)
+        est_tokens = token_utils.estimate_tokens(text)
+        return {
+            "content": [{"type": "text", "text": f"copied={copied} ({method}), ~{est_tokens} tokens"}],
+            "structuredContent": {
+                "copied": copied,
+                "method": method,
+                "est_tokens": est_tokens,
+                "text": text,
+            },
+        }
+
+    def tool_read_archive(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+        filename = str(args.get("filename") or "").strip()
+        if not filename or "/" in filename or "\\" in filename or ".." in filename:
+            return {"isError": True, "content": [{"type": "text", "text": "无效的归档文件名。"}]}
+        arch_dir = (rolling_engine.handoff_dir(ws) / "archive").resolve()
+        target = (arch_dir / filename).resolve()
+        if not str(target).startswith(str(arch_dir)) or not target.is_file():
+            return {"isError": True, "content": [{"type": "text", "text": f"归档文件不存在：{filename}"}]}
+        content = target.read_text(encoding="utf-8", errors="replace")
+        return {
+            "content": [{"type": "text", "text": f"loaded archive {filename}"}],
+            "structuredContent": {
+                "filename": filename,
+                "content": content,
+                "est_tokens": token_utils.estimate_tokens(content),
+            },
+        }
+
+    def tool_reset_handoff(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+        keep_archives = bool(args.get("keep_archives", True))
+        hdir = rolling_engine.handoff_dir(ws)
+        backup_name = ""
+        if hdir.is_dir():
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            if keep_archives:
+                backup_dir = hdir / "archive" / f"reset_{ts}"
+                moved_any = False
+                for fname in ("state.json", "HANDOFF.md"):
+                    src = hdir / fname
+                    if src.is_file():
+                        backup_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, backup_dir / fname)
+                        src.unlink()
+                        moved_any = True
+                for tmp_name in ("pending_brief.md", "pending_meta.json", "delta.json"):
+                    src = hdir / tmp_name
+                    if src.is_file():
+                        src.unlink()
+                if moved_any:
+                    backup_name = f"archive/reset_{ts}"
+            else:
+                shutil.rmtree(hdir, ignore_errors=True)
+
+        dash = self._build_dashboard(ws)
+        msg = "已重置当前工作区交接状态" + (f"（旧记录已备份至 .handoff/{backup_name}）" if backup_name else "")
+        dash["notice"] = msg
+        return {
+            "content": [{"type": "text", "text": msg}],
+            "structuredContent": dash,
+        }
+
+    def tool_open_handoff_folder(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先选择有效的工作区目录。"}]}
+        target_dir = rolling_engine.handoff_dir(ws)
+        if not target_dir.is_dir():
+            target_dir = ws
+        try:
+            if os.name == "nt":
+                os.startfile(str(target_dir))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target_dir)])
+            else:
+                subprocess.Popen(["xdg-open", str(target_dir)])
+            return {
+                "content": [{"type": "text", "text": f"opened: {target_dir}"}],
+                "structuredContent": {"opened": True, "path": str(target_dir)},
+            }
+        except Exception as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "structuredContent": {"opened": False, "path": str(target_dir)},
+            }
+
+    # ---- JSON-RPC 2.0 Dispatcher ----
+
+    def list_tools_payload(self) -> List[Dict[str, Any]]:
+        app_only = {"ui": {"visibility": ["app"]}}
+        return [
+            {
+                "name": "open_dev_handoff",
+                "title": "Dev 助手",
+                "description": "Open the Dev Handoff side pane to browse handoff cards, inspect/edit HANDOFF.md, manage scoped pitfalls, and attach or copy context.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string", "description": "Optional target workspace directory path."},
+                    },
+                },
+                "_meta": {
+                    "ui": {"resourceUri": APP_URI},
+                    "com.google.antigravity/ui": {
+                        "entrypoints": [
+                            {"type": "aux_pane", "title": "Dev 助手"},
+                            {"type": "global", "title": "Dev 助手"},
+                        ]
+                    },
+                },
+            },
+            {
+                "name": "list_packs",
+                "title": "List Handoff Packs",
+                "description": "Internal app tool: discover local workspaces with .handoff/ packs and resolve conversation titles.",
+                "inputSchema": {"type": "object", "properties": {}},
+                "_meta": app_only,
+            },
+            {
+                "name": "get_dashboard",
+                "title": "Get Handoff Dashboard",
+                "description": "Internal app tool: fetch workspace HANDOFF.md, token budget, pitfalls, archives, and pack cards.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"workspace": {"type": "string"}},
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "set_workspace",
+                "title": "Set Target Workspace",
+                "description": "Internal app tool: switch and persist active workspace path for the handoff panel.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"workspace": {"type": "string"}},
+                    "required": ["workspace"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "save_handoff",
+                "title": "Save HANDOFF.md",
+                "description": "Internal app tool: atomically save edited HANDOFF.md and keep .git/info/exclude protected.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "markdown": {"type": "string"},
+                    },
+                    "required": ["markdown"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "rerender_handoff",
+                "title": "Re-render HANDOFF.md",
+                "description": "Internal app tool: rebuild HANDOFF.md from state.json and fresh deterministic Git/code probe.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"workspace": {"type": "string"}},
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "mutate_pitfall",
+                "title": "Mutate Pitfall",
+                "description": "Internal app tool: add, toggle_pin, or archive a scoped pitfall and optionally re-render HANDOFF.md.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "action": {"type": "string", "enum": ["add", "toggle_pin", "archive"]},
+                        "id": {"type": "string"},
+                        "scope": {"type": "string", "enum": ["global", "file"]},
+                        "files": {"type": "array", "items": {"type": "string"}},
+                        "rule": {"type": "string"},
+                        "pinned": {"type": "boolean"},
+                        "reason": {"type": "string"},
+                        "auto_render": {"type": "boolean"},
+                    },
+                    "required": ["action"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "copy_handoff",
+                "title": "Copy Handoff to Clipboard",
+                "description": "Internal app tool: write HANDOFF.md text to native OS clipboard without auto-sending.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "text": {"type": "string"},
+                    },
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "read_archive",
+                "title": "Read Archive File",
+                "description": "Internal app tool: read a markdown archive file under .handoff/archive/.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "filename": {"type": "string"},
+                    },
+                    "required": ["filename"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "reset_handoff",
+                "title": "Reset Workspace Handoff",
+                "description": "Internal app tool: backup and reset .handoff/state.json and HANDOFF.md.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "keep_archives": {"type": "boolean"},
+                    },
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "open_handoff_folder",
+                "title": "Open Handoff Folder",
+                "description": "Internal app tool: open .handoff directory in the OS file manager.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"workspace": {"type": "string"}},
+                },
+                "_meta": app_only,
+            },
+        ]
+
+    def process_message(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Process a single JSON-RPC request and return the response dict (or None for notifications)."""
+        req_id = msg.get("id")
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            proto = params.get("protocolVersion") or "2025-03-26"
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": SERVER_INFO,
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": APP_URI,
+                            "name": "Dev Handoff 面板",
+                            "description": "Lightweight card-based panel for HANDOFF.md preview/edit, token budget, scoped pitfall lifecycle, and safe context loading.",
+                            "mimeType": "text/html;profile=mcp-app",
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                },
+            }
+
+        if method == "resources/read":
+            uri = params.get("uri")
+            if uri != APP_URI:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}}
+            html_path = self._get_html_path()
+            if not html_path.is_file():
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"UI HTML not found: {html_path}"}}
+            html_text = html_path.read_text(encoding="utf-8")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": APP_URI,
+                            "mimeType": "text/html;profile=mcp-app",
+                            "text": html_text,
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }
+                    ]
+                },
+            }
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.list_tools_payload()}}
+
+        if method == "tools/call":
+            name = params.get("name", "")
+            args = params.get("arguments") or {}
+            dispatch = {
+                "open_dev_handoff": self.tool_open_dev_handoff,
+                "list_packs": self.tool_list_packs,
+                "get_dashboard": self.tool_get_dashboard,
+                "set_workspace": self.tool_set_workspace,
+                "save_handoff": self.tool_save_handoff,
+                "rerender_handoff": self.tool_rerender_handoff,
+                "mutate_pitfall": self.tool_mutate_pitfall,
+                "copy_handoff": self.tool_copy_handoff,
+                "read_archive": self.tool_read_archive,
+                "reset_handoff": self.tool_reset_handoff,
+                "open_handoff_folder": self.tool_open_handoff_folder,
+            }
+            handler = dispatch.get(name)
+            if not handler:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
+            try:
+                res = handler(args)
+                return {"jsonrpc": "2.0", "id": req_id, "result": res}
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"Tool error: {exc}"}],
+                    },
+                }
+
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+    def handle_request(self, msg: Dict[str, Any]) -> None:
+        resp = self.process_message(msg)
+        if resp is not None:
+            _send(resp)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Antigravity Dev Handoff MCP App Server")
+    parser.add_argument("--plugin-root", default=str(PLUGIN_ROOT_DEFAULT))
+    parser.add_argument("--data-dir", default=None)
+    args, _ = parser.parse_known_args()
+
+    plugin_root = Path(args.plugin_root).resolve()
+    data_dir = (
+        Path(args.data_dir).resolve()
+        if args.data_dir
+        else Path.home() / ".gemini" / "antigravity" / "plugin_data" / "antigravity-dev-helper"
+    )
+    server = DevHandoffServer(plugin_root, data_dir)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        server.handle_request(msg)
+
+
+if __name__ == "__main__":
+    main()

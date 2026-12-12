@@ -22,7 +22,8 @@ from cli import (
 
 class TestCLISmoke(unittest.TestCase):
     def test_modules_importable_and_version_set(self) -> None:
-        self.assertEqual(__version__, "0.1.0")
+        plugin_meta = json.loads((Path(__file__).resolve().parent.parent / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, plugin_meta["version"])
         self.assertTrue(callable(env_probe.probe_workspace))
         self.assertTrue(callable(chat_dehydrator.dehydrate_transcript))
         self.assertTrue(callable(rolling_engine.write_pending_brief))

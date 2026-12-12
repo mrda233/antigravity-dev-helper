@@ -1,0 +1,1198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Dev 助手</title>
+<style>
+  :root {
+    --accent: #3b82f6;
+    --ok: #10b981;
+    --warn: #d97706;
+    --danger: #ef4444;
+    --radius: 10px;
+    --host-top-inset: 0px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100vh;
+    overflow: hidden;
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-family: var(--font-sans, "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  button, input, select, textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  .view {
+    display: none;
+    flex-direction: column;
+    height: 100vh;
+    width: 100%;
+    overflow: hidden;
+  }
+  .view.active {
+    display: flex;
+  }
+
+  /* Shared buttons & inputs */
+  .btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    transition: border-color 0.14s ease, background 0.14s ease, opacity 0.14s ease;
+  }
+  .btn:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-sm {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn-mounted {
+    background: color-mix(in srgb, var(--ok) 18%, transparent);
+    border-color: var(--ok);
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .btn-danger {
+    border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+    color: var(--danger);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    border-color: var(--danger);
+  }
+
+  .text-input {
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-size: 12px;
+    outline: none;
+  }
+  .text-input:focus {
+    border-color: var(--accent);
+  }
+  .spacer { flex: 1; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 99px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.26));
+    background: var(--color-background-primary, #12141a);
+    font-size: 10.5px;
+    color: var(--color-text-secondary, #8f98ad);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pill-ok {
+    border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+    color: var(--ok);
+  }
+  .pill-warn {
+    border-color: color-mix(in srgb, var(--warn) 50%, transparent);
+    color: var(--warn);
+  }
+  .pill-danger {
+    border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+    color: var(--danger);
+  }
+
+  /* =========================================================
+     VIEW 1: Card-Grid Gallery (aligned with RP Character Picker)
+     ========================================================= */
+  .gal-header {
+    flex-shrink: 0;
+    padding: calc(10px + var(--host-top-inset, 0px)) 12px 8px 12px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    background: var(--color-background-secondary, #181b23);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .gal-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .gal-title {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .gal-count {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 9%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+  }
+  .gal-search-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .gal-add-bar {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+  }
+  .gal-add-bar.open {
+    display: flex;
+  }
+
+  .pack-grid-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 12px 18px 12px;
+  }
+  .pack-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px;
+    align-content: start;
+  }
+  @media (max-width: 480px) {
+    .pack-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .pack-card {
+    position: relative;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.26));
+    background: var(--color-background-secondary, #181b23);
+    display: flex;
+    flex-direction: column;
+    cursor: pointer;
+    text-align: left;
+    padding: 0;
+    color: var(--color-text-primary, #eceef4);
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .pack-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--card-accent, var(--accent));
+    box-shadow: 0 8px 20px color-mix(in srgb, #000000 14%, transparent);
+  }
+
+  /* Card Cover: conversation title + rendered token budget meter */
+  .pack-cover {
+    position: relative;
+    padding: 11px 12px 11px 12px;
+    min-height: 138px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+    background:
+      radial-gradient(ellipse 90% 70% at 15% 0%, color-mix(in srgb, var(--card-accent, #3b82f6) 18%, transparent), transparent 72%),
+      linear-gradient(180deg, color-mix(in srgb, var(--card-accent, #3b82f6) 6%, var(--color-background-primary, #12141a)), var(--color-background-primary, #12141a));
+  }
+  .pack-cover-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pack-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .round-chip {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--card-accent, #3b82f6) 18%, transparent);
+    color: var(--card-accent, var(--accent));
+    border: 1px solid color-mix(in srgb, var(--card-accent, #3b82f6) 40%, transparent);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .branch-chip {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 8%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cover-quick-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: color-mix(in srgb, var(--color-background-secondary, #181b23) 86%, transparent);
+    color: var(--color-text-primary, #eceef4);
+    font-size: 10.5px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .cover-quick-btn:hover {
+    border-color: var(--card-accent, var(--accent));
+    color: var(--card-accent, var(--accent));
+  }
+
+  .pack-conv-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .pack-conv-label {
+    font-size: 10px;
+    color: var(--color-text-tertiary, #7f8799);
+    letter-spacing: 0.02em;
+  }
+  .pack-conv-title {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.38;
+    color: var(--color-text-primary, #eceef4);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  /* Cover Token Budget Gauge */
+  .cover-meter {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--color-background-secondary, #181b23) 78%, transparent);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+  }
+  .cover-meter-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .cover-meter-num {
+    font-weight: 600;
+    color: var(--color-text-primary, #eceef4);
+  }
+  .cover-meter-pct {
+    font-weight: 700;
+  }
+  .cover-meter-track {
+    position: relative;
+    width: 100%;
+    height: 6px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 12%, transparent);
+    overflow: hidden;
+  }
+  .cover-meter-track::after {
+    content: "";
+    position: absolute;
+    left: 80%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 28%, transparent);
+  }
+  .cover-meter-fill {
+    height: 100%;
+    border-radius: 99px;
+    transition: width 0.2s ease;
+  }
+
+  /* Card Footer */
+  .pack-foot {
+    padding: 8px 11px 9px 11px;
+    border-top: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.18));
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .pack-foot-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .pack-ws-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--color-text-primary, #eceef4);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pack-time {
+    font-size: 10px;
+    color: var(--color-text-tertiary, #7f8799);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pack-foot-sub {
+    font-size: 10.5px;
+    color: var(--color-text-secondary, #8f98ad);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* =========================================================
+     VIEW 2: Detail Workbench (Preview/Edit, Pitfalls, Archive)
+     ========================================================= */
+  .header {
+    flex-shrink: 0;
+    padding: calc(8px + var(--host-top-inset, 0px)) 10px 6px 10px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    background: var(--color-background-secondary, #181b23);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .detail-top {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .detail-title-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .detail-conv-title {
+    font-size: 13px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .detail-ws-sub {
+    font-size: 10.5px;
+    color: var(--color-text-tertiary, #7f8799);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  .meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+  }
+
+  .budget-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .budget-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+    font-variant-numeric: tabular-nums;
+  }
+  .budget-track {
+    position: relative;
+    width: 100%;
+    height: 6px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 12%, transparent);
+    overflow: hidden;
+  }
+  .budget-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 99px;
+    background: var(--ok);
+    transition: width 0.18s ease, background-color 0.18s ease;
+  }
+
+  /* Tabs */
+  .tabs {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px 0 10px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    background: var(--color-background-secondary, #181b23);
+  }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    color: var(--color-text-secondary, #8f98ad);
+    padding: 5px 10px 7px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .tab-btn:hover {
+    color: var(--color-text-primary, #eceef4);
+  }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+    font-weight: 600;
+  }
+  .tab-badge {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 10%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+  }
+
+  .main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tab-panel {
+    display: none;
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tab-panel.active {
+    display: flex;
+  }
+
+  .subbar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.16));
+    background: var(--color-background-primary, #12141a);
+  }
+  .seg-group {
+    display: inline-flex;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--color-text-secondary, #8f98ad);
+    height: 24px;
+    padding: 0 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .seg-btn.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .dirty-dot {
+    display: none;
+    font-size: 11px;
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .dirty-dot.show { display: inline; }
+
+  .handoff-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .md-preview {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px 16px 12px;
+    user-select: text;
+    word-break: break-word;
+  }
+  .md-preview h1 { font-size: 15px; margin: 0 0 8px 0; padding-bottom: 5px; border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2)); }
+  .md-preview h2 { font-size: 13.5px; margin: 12px 0 6px 0; color: var(--accent); }
+  .md-preview h3 { font-size: 12.5px; margin: 9px 0 4px 0; }
+  .md-preview p { margin: 4px 0 6px 0; }
+  .md-preview ul, .md-preview ol { margin: 4px 0 8px 0; padding-left: 18px; }
+  .md-preview li { margin: 2px 0; }
+  .md-preview blockquote {
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 3px solid var(--accent);
+    background: color-mix(in srgb, var(--color-text-primary, #888) 5%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+    font-size: 11.5px;
+  }
+  .md-preview pre {
+    margin: 6px 0;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--color-background-secondary, #181b23);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+  .md-preview code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 9%, transparent);
+  }
+  .md-preview pre code {
+    padding: 0;
+    background: transparent;
+  }
+
+  .md-editor {
+    display: none;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    border: none;
+    resize: none;
+    outline: none;
+    padding: 10px 12px;
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Cascadia Mono", monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
+    tab-size: 2;
+  }
+
+  .empty-state {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 28px 16px;
+    gap: 8px;
+    color: var(--color-text-secondary, #8f98ad);
+  }
+  .empty-state strong {
+    color: var(--color-text-primary, #eceef4);
+    font-size: 13px;
+  }
+  .empty-state code {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 10%, transparent);
+  }
+
+  /* Pitfalls & Archive */
+  .scroll-pane {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 10px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .add-form {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
+    background: var(--color-background-secondary, #181b23);
+  }
+  .add-form.open { display: flex; }
+  .form-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+    min-width: 120px;
+  }
+  .form-field label {
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+  }
+  .form-field input,
+  .form-field select,
+  .form-field textarea {
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-size: 11.5px;
+    outline: none;
+  }
+  .form-field input:focus,
+  .form-field select:focus,
+  .form-field textarea:focus {
+    border-color: var(--accent);
+  }
+  .check-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--color-text-secondary, #8f98ad);
+    cursor: pointer;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-text-secondary, #8f98ad);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 2px 0 2px;
+  }
+  .pf-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pf-card {
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+    border-radius: var(--radius);
+    background: var(--color-background-secondary, #181b23);
+    padding: 8px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .pf-card.sleeping {
+    opacity: 0.72;
+    border-style: dashed;
+  }
+  .pf-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .pf-id {
+    font-weight: 700;
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot-active { background: var(--ok); }
+  .dot-sleep { background: var(--color-text-tertiary, #6b7280); }
+  .pf-tag {
+    font-size: 10.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--color-text-primary, #888) 8%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pf-tag-global {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+  }
+  .pf-tag-pin {
+    background: color-mix(in srgb, var(--warn) 18%, transparent);
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .pf-rule {
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--color-text-primary, #eceef4);
+    user-select: text;
+    word-break: break-word;
+  }
+  .pf-foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--color-text-tertiary, #7f8799);
+  }
+  .pf-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .arch-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .arch-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+    background: var(--color-background-secondary, #181b23);
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+  }
+  .arch-item:hover,
+  .arch-item.active {
+    border-color: var(--accent);
+  }
+  .arch-name {
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .arch-meta {
+    font-size: 10.5px;
+    color: var(--color-text-tertiary, #7f8799);
+  }
+  .arch-viewer {
+    display: none;
+    flex-direction: column;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+    border-radius: var(--radius);
+    background: var(--color-background-secondary, #181b23);
+    overflow: hidden;
+  }
+  .arch-viewer.open { display: flex; }
+  .arch-viewer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 9px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.18));
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .arch-viewer-body {
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 8px 10px;
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+  }
+  .reset-box {
+    margin-top: auto;
+    padding: 10px;
+    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+    background: color-mix(in srgb, var(--danger) 6%, var(--color-background-secondary, #181b23));
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .reset-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--danger);
+  }
+  .reset-desc {
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+  }
+
+  .footer {
+    flex-shrink: 0;
+    padding: 8px 10px;
+    border-top: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.2));
+    background: var(--color-background-secondary, #181b23);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .footer-note {
+    font-size: 10.5px;
+    color: var(--color-text-tertiary, #7f8799);
+  }
+
+  /* Copy fallback modal */
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 40;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 100%;
+    max-width: 520px;
+    max-height: 80vh;
+    background: var(--color-background-secondary, #181b23);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .modal-card textarea {
+    width: 100%;
+    height: 220px;
+    resize: vertical;
+    padding: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
+    background: var(--color-background-primary, #12141a);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+  }
+
+  /* Toast */
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 66px;
+    transform: translateX(-50%) translateY(8px);
+    padding: 6px 12px;
+    border-radius: 99px;
+    background: rgba(17, 24, 39, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #f3f4f6;
+    font-size: 11.5px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 60;
+    max-width: 90%;
+    text-align: center;
+  }
+  #toast.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+</style>
+</head>
+<body>
+  <!-- =========================================================
+       VIEW 1: Card-Grid Handoff Pack Gallery
+       ========================================================= -->
+  <div id="gallery-view" class="view active">
+    <header class="gal-header">
+      <div class="gal-top">
+        <div class="gal-title">
+          <span>交接包库</span>
+          <span class="gal-count" id="gal-pack-count">0 个</span>
+        </div>
+        <span class="spacer"></span>
+        <button id="btn-gal-add-toggle" class="btn btn-sm" type="button">+ 添加工作区</button>
+        <button id="btn-gal-refresh" class="btn btn-sm" type="button">刷新</button>
+      </div>
+
+      <div class="gal-search-row">
+        <input
+          id="gal-search"
+          class="text-input"
+          type="text"
+          placeholder="搜索对话名、项目名或当前任务..."
+        />
+      </div>
+
+      <div id="gal-add-bar" class="gal-add-bar">
+        <input
+          id="gal-ws-input"
+          class="text-input"
+          type="text"
+          placeholder="输入本地项目路径（如 D:\repo\my-app）..."
+        />
+        <button id="btn-gal-ws-confirm" class="btn btn-sm btn-primary" type="button">打开</button>
+        <button id="btn-gal-ws-cancel" class="btn btn-sm" type="button">取消</button>
+      </div>
+    </header>
+
+    <div class="pack-grid-wrap">
+      <div id="pack-grid" class="pack-grid"></div>
+      <div id="gal-empty" class="empty-state" style="display:none;">
+        <strong>尚未发现交接包</strong>
+        <div>在任意开发对话中触发 <code>dev-handoff</code> 技能生成 <code>.handoff/HANDOFF.md</code>，或点击上方「+ 添加工作区」手动导入项目目录。</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       VIEW 2: Single Pack Detail Workbench
+       ========================================================= -->
+  <div id="detail-view" class="view">
+    <header class="header">
+      <div class="detail-top">
+        <div class="detail-title-wrap">
+          <div id="detail-conv-title" class="detail-conv-title">Dev Handoff</div>
+          <div id="detail-ws-sub" class="detail-ws-sub"></div>
+        </div>
+        <button id="btn-refresh" class="btn btn-sm" type="button" title="刷新 Git 探针与工作记忆">刷新</button>
+        <button id="btn-open-dir" class="btn btn-sm" type="button" title="在文件管理器打开 .handoff 目录">目录</button>
+        <button id="btn-back-gallery" class="btn btn-sm" type="button" title="返回主页 (Esc)">返回主页</button>
+      </div>
+
+      <div class="meta-row" id="meta-row">
+        <span class="pill" id="pill-round">Round 0</span>
+        <span class="pill" id="pill-git">未检测到 Git</span>
+        <span class="pill" id="pill-pf">避坑 0 激活 / 0 休眠</span>
+      </div>
+
+      <div class="budget-wrap">
+        <div class="budget-top">
+          <span id="budget-text">HANDOFF.md ~0 / 4,000 tokens</span>
+          <span id="budget-pct">0%</span>
+        </div>
+        <div class="budget-track">
+          <div class="budget-fill" id="budget-fill"></div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="handoff" type="button">交接包</button>
+      <button class="tab-btn" data-tab="pitfalls" type="button">避坑库 <span class="tab-badge" id="badge-pf">0</span></button>
+      <button class="tab-btn" data-tab="archive" type="button">归档与重置 <span class="tab-badge" id="badge-arch">0</span></button>
+    </nav>
+
+    <main class="main">
+      <!-- Tab 1: HANDOFF.md Preview & Editor -->
+      <section class="tab-panel active" id="panel-handoff">
+        <div class="subbar">
+          <div class="seg-group">
+            <button id="btn-mode-preview" class="seg-btn active" type="button">预览</button>
+            <button id="btn-mode-edit" class="seg-btn" type="button">编辑</button>
+          </div>
+          <span id="dirty-indicator" class="dirty-dot">● 未保存</span>
+          <span class="spacer"></span>
+          <button id="btn-rerender" class="btn btn-sm" type="button" title="按 state.json 与最新 Git 快照重新渲染 HANDOFF.md">从 state 重渲</button>
+          <button id="btn-save-md" class="btn btn-sm btn-primary" type="button" disabled title="保存当前编辑内容到 .handoff/HANDOFF.md (Ctrl+S)">保存修改</button>
+        </div>
+
+        <div class="handoff-body">
+          <div id="handoff-empty" class="empty-state" style="display:none;">
+            <strong>当前工作区尚未生成 HANDOFF.md</strong>
+            <div>可在对话中触发 <code>dev-handoff</code> 技能生成，或点击下方从已有 state.json 渲染。</div>
+            <button id="btn-empty-rerender" class="btn btn-sm" type="button">从已有 state.json 渲染</button>
+          </div>
+          <article id="md-preview" class="md-preview"></article>
+          <textarea id="md-editor" class="md-editor" spellcheck="false" placeholder="在此微调 HANDOFF.md 内容..."></textarea>
+        </div>
+      </section>
+
+      <!-- Tab 2: Scoped Pitfalls -->
+      <section class="tab-panel" id="panel-pitfalls">
+        <div class="subbar">
+          <span class="pill" id="pf-global-cap">Global 0 / 4</span>
+          <span class="spacer"></span>
+          <button id="btn-toggle-add-pf" class="btn btn-sm btn-primary" type="button">+ 新增避坑</button>
+        </div>
+
+        <div class="scroll-pane">
+          <form id="pf-add-form" class="add-form">
+            <div class="form-row">
+              <div class="form-field" style="flex:0 0 120px;">
+                <label for="pf-scope">作用域</label>
+                <select id="pf-scope">
+                  <option value="file">file (按路径唤醒)</option>
+                  <option value="global">global (全局红线)</option>
+                </select>
+              </div>
+              <div class="form-field" id="pf-files-wrap">
+                <label for="pf-files">绑定路径（相对路径或目录前缀，逗号分隔）</label>
+                <input id="pf-files" type="text" placeholder="例如：cli/env_probe.py, ui/" />
+              </div>
+            </div>
+            <div class="form-field">
+              <label for="pf-rule">避坑规则（简洁写明禁止项 + 正确做法）</label>
+              <textarea id="pf-rule" rows="2" placeholder="例如：禁止在沙箱外批量拼接无关命令..."></textarea>
+            </div>
+            <div class="form-row">
+              <label class="check-label">
+                <input id="pf-pinned" type="checkbox" />
+                <span>立即 Pin（豁免 4 轮 TTL 自动归档）</span>
+              </label>
+              <span class="spacer"></span>
+              <button id="btn-pf-cancel" class="btn btn-sm" type="button">取消</button>
+              <button id="btn-pf-submit" class="btn btn-sm btn-primary" type="submit">保存并更新</button>
+            </div>
+          </form>
+
+          <div class="section-label">
+            <span>当前激活（注入 HANDOFF.md）</span>
+            <span id="pf-active-count">0 条</span>
+          </div>
+          <div id="pf-active-list" class="pf-list"></div>
+
+          <div class="section-label">
+            <span>休眠中（未触及路径，占 0 token）</span>
+            <span id="pf-sleep-count">0 条</span>
+          </div>
+          <div id="pf-sleep-list" class="pf-list"></div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Archive & Reset -->
+      <section class="tab-panel" id="panel-archive">
+        <div class="scroll-pane">
+          <div class="section-label">
+            <span>历史归档（.handoff/archive/）</span>
+            <span id="arch-count">0 份</span>
+          </div>
+          <div id="arch-list" class="arch-list"></div>
+
+          <div id="arch-viewer" class="arch-viewer">
+            <div class="arch-viewer-head">
+              <span id="arch-viewer-title">archive</span>
+              <div class="pf-actions">
+                <button id="btn-arch-copy" class="btn btn-sm" type="button">复制内容</button>
+                <button id="btn-arch-close" class="btn btn-sm" type="button">收起</button>
+              </div>
+            </div>
+            <pre id="arch-viewer-body" class="arch-viewer-body"></pre>
+          </div>
+
+          <div class="reset-box">
+            <div class="reset-title">重置当前工作区交接状态</div>
+            <div class="reset-desc">将清空当前的 state.json 与 HANDOFF.md，用于开启全新独立里程碑。不会触碰任何项目业务代码。</div>
+            <label class="check-label">
+              <input id="chk-keep-arch" type="checkbox" checked />
+              <span>保留 .handoff/archive/ 历史并自动备份旧 state / HANDOFF</span>
+            </label>
+            <div class="form-row">
+              <button id="btn-reset-state" class="btn btn-sm btn-danger" type="button">重置交接状态</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-actions">
+        <button id="btn-footer-exit" class="btn" type="button" title="返回主页 (Esc)">返回主页</button>
+        <span class="spacer"></span>
+        <button id="btn-attach-ctx" class="btn btn-primary" type="button" style="display:none;" title="作为上下文 pill 挂载到本会话下一条消息，不会自动发送">挂载到下条消息</button>
+        <button id="btn-copy-handoff" class="btn" type="button" title="写入系统剪贴板，切到新对话按 Ctrl+V 粘贴（永不自动发送）">一键复制 HANDOFF.md</button>
+      </div>
+      <div class="footer-note" id="footer-note">只挂载上下文或写入剪贴板，严禁自动发送。</div>
+    </footer>
+  </div>
+
+  <!-- Manual copy fallback modal -->
+  <div id="copy-modal" class="modal-backdrop">
+    <div class="modal-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>手动复制交接包</strong>
+        <button id="btn-copy-modal-close" class="btn btn-sm" type="button">关闭</button>
+      </div>
+      <textarea id="copy-modal-text" readonly></textarea>
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button id="btn-copy-modal-sel" class="btn btn-sm btn-primary" type="button">全选并复制</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast"></div>
+  <script type="module">/*__INLINE_BUNDLE__*/</script>
+</body>
+</html>

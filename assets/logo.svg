@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="devGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="16" width="104" height="96" rx="22" fill="url(#devGrad)"/>
+  <rect x="19" y="23" width="90" height="82" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="2.5"/>
+  <circle cx="34" cy="36" r="4.5" fill="#ffffff" fill-opacity="0.7"/>
+  <circle cx="48" cy="36" r="4.5" fill="#ffffff" fill-opacity="0.45"/>
+  <path d="M36 56 L58 72 L36 88" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="66" y1="88" x2="94" y2="88" stroke="#a5f3fc" stroke-width="11" stroke-linecap="round"/>
+</svg>
