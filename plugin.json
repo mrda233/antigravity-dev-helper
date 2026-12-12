@@ -1,0 +1,6 @@
+{
+  "name": "antigravity-dev-helper",
+  "displayName": "Dev Helper",
+  "version": "0.1.0",
+  "description": "Lightweight local working-memory & low-token handoff engine for multi-session coding in Antigravity: deterministic Git/code probing, transcript dehydration, 3-tier rolling memory, scoped pitfall lifecycle, and <=4k token HANDOFF.md generation."
+}

@@ -1,0 +1,587 @@
+# -*- coding: utf-8 -*-
+"""
+Comprehensive Phase 1 & Phase 2 unit tests for antigravity-dev-helper:
+  - Module A: env_probe (Git + non-Git, tech stack, filtered 2L tree, Python/TS symbols, .git/info/exclude)
+  - Module B: chat_dehydrator (>= 75% compression on 100k+ coding log, thinking stripped, error preserved, budget gate)
+  - Module C & D: 5-round rolling simulation (R1 -> R5: R2 Warm+archive, R3 Cold merge, file pitfall sleep/wake,
+                  R5 TTL auto-archive to pitfalls_archive.md, pinned exemption, global 4-item cap)
+  - Module E: handoff_builder (<= 4,000 token hard cap, deterministic trim order preserving Sec 0 & Sec 3)
+  - End-to-end two-stage CLI (`prepare` -> `delta.json` -> `assemble` -> `pitfall` -> `render`)
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from cli import (
+    chat_dehydrator,
+    env_probe,
+    handoff_builder,
+    main as cli_main,
+    pitfall_manager,
+    rolling_engine,
+    token_utils,
+)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return proc.stdout.strip()
+
+
+class TestEnvProbe(unittest.TestCase):
+    def test_non_git_workspace_and_multilang_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "package.json").write_text(
+                json.dumps({
+                    "name": "demo",
+                    "engines": {"node": ">=20"},
+                    "dependencies": {"typescript": "^5.0.0"},
+                    "scripts": {"dev": "vite", "build": "tsc && vite build", "test": "vitest"},
+                }),
+                encoding="utf-8",
+            )
+            (ws / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+            (ws / "node_modules" / "ignored_pkg").mkdir(parents=True)
+            (ws / "node_modules" / "ignored_pkg" / "index.js").write_text("export const x = 1;\n", encoding="utf-8")
+            (ws / "src").mkdir()
+            (ws / "src" / "app.ts").write_text(
+                "export interface Config {\n  port: number;\n}\n\n"
+                "export function startServer(cfg: Config) {\n  return cfg.port;\n}\n",
+                encoding="utf-8",
+            )
+            (ws / "src" / "worker.py").write_text(
+                "class JobRunner:\n    def run(self, task_id: str) -> bool:\n        return True\n\n"
+                "def helper(x: int) -> int:\n    return x + 1\n",
+                encoding="utf-8",
+            )
+
+            probe = env_probe.probe_workspace(ws)
+            self.assertFalse(probe["git"]["is_git_repo"])
+            self.assertIn("Node/JS", probe["tech_stack"]["stacks"])
+            self.assertIn("TypeScript", probe["tech_stack"]["stacks"])
+            self.assertEqual(probe["tech_stack"]["commands"]["test"], "pnpm run test")
+            self.assertNotIn("node_modules/", probe["shallow_tree"])
+
+            sym_paths = {f["path"]: f["symbols"] for f in probe["file_symbols"]}
+            self.assertIn("src/app.ts", sym_paths)
+            self.assertIn("src/worker.py", sym_paths)
+            ts_names = [s["name"] for s in sym_paths["src/app.ts"]]
+            py_names = [s["name"] for s in sym_paths["src/worker.py"]]
+            self.assertIn("startServer", ts_names)
+            self.assertIn("JobRunner.run", py_names)
+            self.assertIn("helper", py_names)
+
+    def test_git_probe_and_exclude_zero_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _git(ws, "init")
+            _git(ws, "config", "user.email", "test@example.com")
+            _git(ws, "config", "user.name", "Test User")
+            (ws / "src").mkdir()
+            (ws / "src" / "core.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "commit", "-m", "initial commit")
+
+            # Modify file + create .handoff/ and verify .git/info/exclude hides .handoff/
+            (ws / "src" / "core.py").write_text("def alpha():\n    return 2\n", encoding="utf-8")
+            (ws / ".handoff").mkdir()
+            (ws / ".handoff" / "state.json").write_text("{}\n", encoding="utf-8")
+            self.assertTrue(token_utils.ensure_git_exclude(ws))
+            # Idempotent second call
+            self.assertTrue(token_utils.ensure_git_exclude(ws))
+
+            status = _git(ws, "status", "--short")
+            self.assertNotIn(".handoff", status)
+
+            probe = env_probe.probe_workspace(ws)
+            self.assertTrue(probe["git"]["is_git_repo"])
+            self.assertIn("src/core.py", probe["git"]["dirty_files"])
+            self.assertIn("src/core.py", probe["changed_files"])
+            self.assertTrue(probe["git"]["head_commit"])
+
+    def test_git_probe_untracked_dir_expanded_and_capped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _git(ws, "init")
+            _git(ws, "config", "user.email", "test@example.com")
+            _git(ws, "config", "user.name", "Test User")
+            (ws / "README.md").write_text("init\n", encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "commit", "-m", "init")
+
+            # Create an untracked nested directory with > MAX_STATUS_LINES files
+            sub = ws / "new_mod" / "sub"
+            sub.mkdir(parents=True)
+            (sub / "target.py").write_text("def hit():\n    return True\n", encoding="utf-8")
+            for i in range(30):
+                (ws / "new_mod" / f"extra_{i:02d}.py").write_text(f"X = {i}\n", encoding="utf-8")
+
+            probe = env_probe.probe_workspace(ws)
+            git = probe["git"]
+            # Must expand untracked dirs to concrete file paths for file-scoped pitfall matching
+            self.assertIn("new_mod/sub/target.py", git["dirty_files"])
+            self.assertIn("new_mod/sub/target.py", probe["changed_files"])
+            # status_short must be capped to prevent flooding, while status_total reflects full count
+            self.assertEqual(len(git["status_short"]), env_probe.MAX_STATUS_LINES)
+            self.assertGreaterEqual(git["status_total"], 31)
+
+            # Verify file-scoped pitfall bound to the nested untracked file actually wakes up
+            pitfalls = [
+                {
+                    "id": "p_99",
+                    "scope": "file",
+                    "files": ["new_mod/sub/target.py"],
+                    "rule": "Nested untracked file trap.",
+                    "pinned": False,
+                    "created_round": 1,
+                    "last_active_round": 1,
+                }
+            ]
+            active, sleeping_count = pitfall_manager.select_active_pitfalls(pitfalls, probe["changed_files"])
+            self.assertEqual([p["id"] for p in active], ["p_99"])
+            self.assertEqual(sleeping_count, 0)
+
+
+class TestChatDehydrator(unittest.TestCase):
+    def _build_large_coding_transcript(self, path: Path) -> None:
+        """Build a realistic >120k char Antigravity JSONL coding session with bulky tool outputs."""
+        steps = []
+        idx = 0
+
+        def add(obj: dict) -> None:
+            nonlocal idx
+            obj["step_index"] = idx
+            obj["status"] = "DONE"
+            obj["created_at"] = "2026-12-12T04:00:00Z"
+            steps.append(obj)
+            idx += 1
+
+        huge_file_body = "\n".join(f"{i}: def func_{i}(value): return value * {i}  # padding text for realism" for i in range(1, 350))
+        huge_build_log = "\n".join(f"[INFO] Compiling module_{i}.ts ... ok (12ms)" for i in range(1, 250))
+
+        for turn in range(1, 10):
+            add({
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": f"<USER_REQUEST>\nImplement step {turn}: refactor module_{turn} and keep API compatible.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time\n</ADDITIONAL_METADATA>",
+            })
+            add({
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "thinking": f"Long internal reasoning chain for turn {turn}. " * 40,
+                "tool_calls": [
+                    {"name": "update_focus", "args": {"focus": f'"Working on turn {turn}"'}},
+                    {"name": "read_file", "args": {"Path": f'"C:\\\\repo\\\\src\\\\module_{turn}.py"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"pytest -q"', "toolSummary": f'"Run tests turn {turn}"'}},
+                ],
+            })
+            add({"source": "MODEL", "type": "GENERIC", "content": "Created At: 2026-12-12T12:00:00+08:00\nOK"})
+            add({"source": "MODEL", "type": "GENERIC", "content": f"Showing lines 1-350 of 350\n{huge_file_body}"})
+            add({
+                "source": "MODEL",
+                "type": "GENERIC",
+                "content": f"Command exited with code 0.\n\nCommand output:\n{huge_build_log}\n12 passed in 0.4s",
+            })
+            add({
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "thinking": "Finalizing turn response... " * 25,
+                "content": f"<think>hidden thought</think>Completed module_{turn} refactor and verified 12 tests pass.",
+                "tool_calls": [],
+            })
+
+        # Final turn ends with an UNRESOLVED error traceback
+        add({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nNow enable strict JSON validation in auth_handler.py and run tests.\n</USER_REQUEST>",
+        })
+        add({
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "Editing auth_handler.py...",
+            "tool_calls": [
+                {"name": "edit_file", "args": {"Path": '"C:\\\\repo\\\\src\\\\auth_handler.py"'}},
+                {"name": "run_command", "args": {"CommandLine": '"pytest tests/test_auth.py"', "toolSummary": '"Run auth tests"'}},
+            ],
+        })
+        add({"source": "MODEL", "type": "GENERIC", "content": "Edited file successfully."})
+        add({
+            "source": "MODEL",
+            "type": "GENERIC",
+            "content": (
+                "Command exited with code 1.\n\nCommand output:\n"
+                "Traceback (most recent call last):\n"
+                '  File "src/auth_handler.py", line 88, in verify_token\n'
+                "    raise ValueError('JWT audience mismatch: expected dev-helper')\n"
+                "ValueError: JWT audience mismatch: expected dev-helper\n"
+                "FAILED tests/test_auth.py::test_verify_token - ValueError"
+            ),
+        })
+        add({
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "content": "Auth test currently fails with JWT audience mismatch at src/auth_handler.py:88.",
+            "tool_calls": [],
+        })
+
+        with open(path, "w", encoding="utf-8") as f:
+            for s in steps:
+                f.write(json.dumps(s, ensure_ascii=False) + "\n")
+
+    def test_dehydration_ratio_above_75_percent_and_preserves_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "transcript_full.jsonl"
+            self._build_large_coding_transcript(log_path)
+            self.assertGreater(log_path.stat().st_size, 100_000)
+
+            res = chat_dehydrator.dehydrate_transcript(transcript_path=log_path)
+            self.assertGreaterEqual(res["compression_ratio"], 0.75)
+            self.assertLessEqual(res["dehydrated_tokens_est"], 28000)
+
+            txt = res["text"]
+            # User instructions preserved
+            self.assertIn("Implement step 1: refactor module_1", txt)
+            self.assertIn("enable strict JSON validation in auth_handler.py", txt)
+            # Thinking stripped
+            self.assertNotIn("Long internal reasoning chain", txt)
+            self.assertNotIn("hidden thought", txt)
+            # Tool outputs folded to single-line stubs
+            self.assertIn("[READ ", txt)
+            self.assertIn("[EDIT ", txt)
+            self.assertIn("FAILED (exit 1)", txt)
+            # Unresolved error traceback preserved verbatim
+            self.assertIn("JWT audience mismatch: expected dev-helper", txt)
+            self.assertIsNotNone(res["last_unresolved_error"])
+
+    def test_budget_gate_folds_middle_rounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "transcript_full.jsonl"
+            self._build_large_coding_transcript(log_path)
+            res = chat_dehydrator.dehydrate_transcript(transcript_path=log_path, max_tokens=600)
+            self.assertTrue(res["budget_trimmed"])
+            self.assertLessEqual(res["dehydrated_tokens_est"], 600)
+            self.assertIn("JWT audience mismatch", res["text"])
+
+
+class TestFiveRoundRollingAndPitfallLifecycle(unittest.TestCase):
+    def test_five_round_simulation_and_all_dod_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _git(ws, "init")
+            _git(ws, "config", "user.email", "dev@example.com")
+            _git(ws, "config", "user.name", "Dev")
+            (ws / "src").mkdir()
+            for fn in ("auth.py", "db.py", "legacy.py", "ui.py"):
+                (ws / "src" / fn).write_text(f"def work_{fn[:-3]}():\n    return '{fn}'\n", encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "commit", "-m", "init")
+
+            def run_round(delta: dict, changed: list[str]) -> tuple[dict, dict]:
+                state = rolling_engine.load_state(ws)
+                probe = env_probe.probe_workspace(ws)
+                probe["changed_files"] = list(changed)
+                roll = rolling_engine.apply_delta_and_roll(
+                    workspace_root=ws,
+                    state=state,
+                    delta_raw=delta,
+                    probe_data=probe,
+                    conv_id="11111111-1111-1111-1111-111111111111",
+                    last_step_index=10,
+                )
+                built = handoff_builder.build_handoff_markdown(
+                    state=roll["state"],
+                    probe_data=probe,
+                    active_pitfalls=roll["active_pitfalls"],
+                    sleeping_pitfalls_count=roll["sleeping_pitfalls_count"],
+                    workspace_root=ws,
+                )
+                handoff_builder.write_handoff_file(ws, built["markdown"])
+                return roll, built
+
+            # --- ROUND 1: seed 1 global + 3 file pitfalls ---
+            r1, b1 = run_round(
+                delta={
+                    "round_hot": "R1: Built auth/db/legacy modules and initial API routes.",
+                    "promoted_warm": None,
+                    "merged_cold": "",
+                    "updated_plan": {
+                        "completed": ["Phase 0"],
+                        "current_task": "Implement auth & UI",
+                        "next_steps": ["Wire UI panel"],
+                    },
+                    "pitfall_ops": {
+                        "add": [
+                            {"scope": "global", "files": [], "rule": "Never register always-on MCP tool schemas in main chat."},
+                            {"scope": "file", "files": ["src/auth.py"], "rule": "Auth tokens must verify audience before decoding payload."},
+                            {"scope": "file", "files": ["src/db.py"], "rule": "SQLite connections must close explicitly on Windows to avoid file lock."},
+                            {"scope": "file", "files": ["src/legacy.py"], "rule": "Legacy parser expects UTF-8 without BOM."},
+                        ],
+                        "merge": [],
+                        "retire": [],
+                    },
+                    "focus_files": [{"path": "src/auth.py", "reason": "Core auth verification"}],
+                },
+                changed=["src/auth.py", "src/db.py", "src/legacy.py"],
+            )
+            self.assertEqual(r1["state"]["current_round"], 1)
+            self.assertEqual(r1["state"]["memory"]["warm"], "")
+            self.assertEqual(r1["state"]["memory"]["cold"], "")
+            self.assertEqual(len(r1["active_pitfalls"]), 4)
+            self.assertLessEqual(b1["total_tokens_est"], 4000)
+
+            # Pin p_01 (global) and p_03 (src/db.py) via CLI
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cli_main.main(["pitfall", "pin", "--workspace", str(ws), "--id", "p_01"]), 0)
+                self.assertEqual(cli_main.main(["pitfall", "pin", "--workspace", str(ws), "--id", "p_03"]), 0)
+
+            # --- ROUND 2: only touch src/ui.py -> all 3 file pitfalls SLEEP (0 token in HANDOFF.md) ---
+            r2, b2 = run_round(
+                delta={
+                    "round_hot": "R2: Implemented UI layout in src/ui.py.",
+                    "promoted_warm": "R1 Warm: Built initial auth/db/legacy modules.",
+                    "merged_cold": "",
+                    "updated_plan": {
+                        "completed": ["Phase 0", "Auth scaffold"],
+                        "current_task": "Connect UI to auth",
+                        "next_steps": ["Verify auth flow"],
+                    },
+                    "pitfall_ops": {"add": [], "merge": [], "retire": []},
+                    "focus_files": [{"path": "src/ui.py", "reason": "UI shell"}],
+                },
+                changed=["src/ui.py"],
+            )
+            self.assertEqual(r2["state"]["current_round"], 2)
+            self.assertTrue((ws / ".handoff" / "archive" / "round_01.md").is_file())
+            self.assertEqual(r2["sleeping_pitfalls_count"], 3)
+            self.assertEqual([p["id"] for p in r2["active_pitfalls"]], ["p_01"])
+            self.assertNotIn("Auth tokens must verify audience", b2["markdown"])
+            self.assertNotIn("Legacy parser expects UTF-8", b2["markdown"])
+
+            # --- ROUND 3: touch src/auth.py -> Cold merge triggers + p_02 WAKES UP (last_active_round=3) ---
+            r3, b3 = run_round(
+                delta={
+                    "round_hot": "R3: Fixed audience validation in src/auth.py.",
+                    "promoted_warm": "R2 Warm: Built UI layout in src/ui.py.",
+                    "merged_cold": "R1: Built auth/db/legacy foundations and API routes.",
+                    "updated_plan": {
+                        "completed": ["Phase 0", "Auth scaffold", "UI layout"],
+                        "current_task": "Harden global constraints",
+                        "next_steps": ["Add tests"],
+                    },
+                    "pitfall_ops": {"add": [], "merge": [], "retire": []},
+                    "focus_files": [{"path": "src/auth.py", "reason": "Audience check fix"}],
+                },
+                changed=["src/auth.py"],
+            )
+            self.assertEqual(r3["state"]["current_round"], 3)
+            self.assertTrue((ws / ".handoff" / "archive" / "round_02.md").is_file())
+            self.assertIn("R1:", r3["state"]["memory"]["cold"])
+            active_ids_r3 = [p["id"] for p in r3["active_pitfalls"]]
+            self.assertIn("p_01", active_ids_r3)
+            self.assertIn("p_02", active_ids_r3)  # deterministically woken!
+            self.assertNotIn("p_04", active_ids_r3)  # still sleeping
+            p02_r3 = next(p for p in r3["state"]["pitfalls"] if p["id"] == "p_02")
+            self.assertEqual(p02_r3["last_active_round"], 3)
+
+            # --- ROUND 4: test global 4-cap & pinned protection against model retire ---
+            r4, _ = run_round(
+                delta={
+                    "round_hot": "R4: Added 4 extra global rules and attempted retiring pinned p_01.",
+                    "promoted_warm": "R3 Warm: Fixed src/auth.py audience validation.",
+                    "merged_cold": "R1-R2: Built foundations and UI shell.",
+                    "updated_plan": {
+                        "completed": ["Phase 0", "Auth", "UI"],
+                        "current_task": "Stabilize pitfalls",
+                        "next_steps": ["Run R5 TTL verification"],
+                    },
+                    "pitfall_ops": {
+                        "add": [
+                            {"scope": "global", "files": [], "rule": "Global rule 2: always run_python.cmd on Windows."},
+                            {"scope": "global", "files": [], "rule": "Global rule 3: never auto-send handoff text."},
+                            {"scope": "global", "files": [], "rule": "Global rule 4: keep HANDOFF <= 4000 tokens."},
+                            {"scope": "global", "files": [], "rule": "Global rule 5: triggers one-in-one-out cap."},
+                        ],
+                        "merge": [],
+                        "retire": [{"id": "p_01", "reason": "Model tried to retire pinned global"}],
+                    },
+                    "focus_files": [{"path": "src/ui.py", "reason": "UI polish"}],
+                },
+                changed=["src/ui.py"],
+            )
+            globals_r4 = [p for p in r4["state"]["pitfalls"] if p["scope"] == "global"]
+            self.assertLessEqual(len(globals_r4), 4)
+            self.assertTrue(any(p["id"] == "p_01" for p in globals_r4))  # pinned p_01 protected!
+
+            # --- ROUND 5: p_04 (unpinned, last_active=1 -> 5-1=4 >= 4) AUTO-ARCHIVED;
+            #              p_03 (pinned,   last_active=1 -> 5-1=4 >= 4) EXEMPT;
+            #              p_02 (unpinned, last_active=3 -> 5-3=2 <  4) SURVIVES ---
+            r5, b5 = run_round(
+                delta={
+                    "round_hot": "R5: Final UI cleanup & regression run.",
+                    "promoted_warm": "R4 Warm: Verified global pitfall cap.",
+                    "merged_cold": "R1-R3: Core modules, UI shell, and auth audience fix.",
+                    "updated_plan": {
+                        "completed": ["R1", "R2", "R3", "R4"],
+                        "current_task": "Ship v0.1",
+                        "next_steps": ["Tag release"],
+                    },
+                    "pitfall_ops": {"add": [], "merge": [], "retire": []},
+                    "focus_files": [{"path": "src/ui.py", "reason": "Final polish"}],
+                },
+                changed=["src/ui.py"],
+            )
+            surviving_ids = {p["id"] for p in r5["state"]["pitfalls"]}
+            self.assertNotIn("p_04", surviving_ids)  # expired by 4-round TTL!
+            self.assertIn("p_03", surviving_ids)     # pinned -> exempt from TTL!
+            self.assertIn("p_02", surviving_ids)     # refreshed in R3 -> survives!
+
+            archive_md = (ws / ".handoff" / "archive" / "pitfalls_archive.md").read_text(encoding="utf-8")
+            self.assertIn("p_04", archive_md)
+            self.assertIn("Auto-archived", archive_md)
+
+            self.assertLessEqual(b5["total_tokens_est"], 4000)
+            self.assertLessEqual(b5["token_breakdown"]["section_3_pitfalls"], 350)
+            self.assertLessEqual(len(r5["active_pitfalls"]), 8)
+
+            # Verify .handoff/ never appears in git status
+            self.assertNotIn(".handoff", _git(ws, "status", "--short"))
+
+
+class TestHardBudgetTrimAndTwoStageCLI(unittest.TestCase):
+    def test_hard_4000_token_cap_preserves_guardrails_and_pitfalls(self) -> None:
+        state = {
+            "current_round": 4,
+            "memory": {
+                "cold": "\n".join(f"Milestone {i}: architectural summary text for early round." for i in range(60)),
+                "warm": "\n".join(f"Warm detail {i}: interface contract stabilized." for i in range(60)),
+                "hot": "Hot detail: unresolved error ValueError('critical_bug_marker') at line 42.\n" + ("Detail line.\n" * 40),
+            },
+            "plan": {
+                "completed": ["A", "B", "C"],
+                "current_task": "Fix critical_bug_marker",
+                "next_steps": ["Patch line 42", "Re-run tests"],
+            },
+            "focus_files": [{"path": f"src/mod_{i}.py", "reason": "Focus entry"} for i in range(6)],
+        }
+        probe = {
+            "workspace_root": "/tmp/demo",
+            "git": {"is_git_repo": True, "branch": "main", "head_commit": "abc1234", "recent_commits": ["abc1234 msg"], "status_short": [], "diff_stat": ""},
+            "tech_stack": {"stacks": ["Python"], "commands": {"test": "pytest"}},
+            "shallow_tree": [f"src/file_{i}.py" for i in range(60)],
+            "file_symbols": [
+                {"path": f"src/mod_{i}.py", "symbols": [{"kind": "def", "name": f"fn_{j}", "start_line": j * 10, "end_line": j * 10 + 8} for j in range(12)]}
+                for i in range(6)
+            ],
+            "changed_files": ["src/mod_0.py"],
+        }
+        active_pitfalls = [
+            {"id": "p_01", "scope": "global", "files": [], "rule": "CRITICAL_PITFALL_MUST_SURVIVE", "pinned": True},
+        ]
+
+        # Force tight budget (1,100 tokens) to exercise progressive trimming
+        built = handoff_builder.build_handoff_markdown(
+            state=state,
+            probe_data=probe,
+            active_pitfalls=active_pitfalls,
+            max_tokens=1100,
+            include_guardrails=True,
+        )
+        self.assertTrue(built["within_budget"])
+        self.assertLessEqual(built["total_tokens_est"], 1100)
+        self.assertIn("首轮反盲扫纪律", built["markdown"])
+        self.assertIn("CRITICAL_PITFALL_MUST_SURVIVE", built["markdown"])
+        self.assertIn("critical_bug_marker", built["markdown"])
+
+    def test_end_to_end_prepare_and_assemble_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _git(ws, "init")
+            _git(ws, "config", "user.email", "dev@example.com")
+            _git(ws, "config", "user.name", "Dev")
+            (ws / "app.py").write_text("def main():\n    return 42\n", encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "commit", "-m", "init")
+
+            transcript = ws / "sample_transcript.jsonl"
+            transcript.write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>Build app.py</USER_REQUEST>"}) + "\n"
+                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Built app.py cleanly.", "tool_calls": []}) + "\n",
+                encoding="utf-8",
+            )
+
+            # Stage 1: prepare
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = cli_main.main(["prepare", "--workspace", str(ws), "--transcript", str(transcript)])
+            self.assertEqual(rc1, 0)
+            prep_out = json.loads(buf1.getvalue())
+            self.assertTrue(prep_out["ok"])
+            self.assertTrue(Path(prep_out["brief_path"]).is_file())
+
+            # Stage 2: author delta.json
+            delta_path = Path(prep_out["delta_path"])
+            delta_path.write_text(
+                json.dumps({
+                    "round_hot": "Implemented app.py main() returning 42.",
+                    "promoted_warm": None,
+                    "merged_cold": "",
+                    "updated_plan": {
+                        "completed": ["app.py skeleton"],
+                        "current_task": "Add CLI flags",
+                        "next_steps": ["Parse args"],
+                    },
+                    "pitfall_ops": {
+                        "add": [{"scope": "global", "files": [], "rule": "Keep pure stdlib only."}],
+                        "merge": [],
+                        "retire": [],
+                    },
+                    "focus_files": [{"path": "app.py", "reason": "Entry point"}],
+                }),
+                encoding="utf-8",
+            )
+
+            # Stage 3: assemble
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main.main(["assemble", "--workspace", str(ws)])
+            self.assertEqual(rc2, 0)
+            asm_out = json.loads(buf2.getvalue())
+            self.assertTrue(asm_out["ok"])
+            self.assertEqual(asm_out["current_round"], 1)
+            self.assertTrue(asm_out["within_budget"])
+            self.assertTrue(Path(asm_out["handoff_path"]).is_file())
+            self.assertNotIn(".handoff", _git(ws, "status", "--short"))
+
+            # Optional external API switch defaults to False when env vars unset
+            prev_u = os.environ.pop("HANDOFF_API_URL", None)
+            prev_k = os.environ.pop("HANDOFF_API_KEY", None)
+            try:
+                self.assertFalse(rolling_engine.has_external_api_config())
+            finally:
+                if prev_u is not None:
+                    os.environ["HANDOFF_API_URL"] = prev_u
+                if prev_k is not None:
+                    os.environ["HANDOFF_API_KEY"] = prev_k
+
+
+if __name__ == "__main__":
+    unittest.main()
