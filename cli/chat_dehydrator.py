@@ -23,7 +23,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .token_utils import estimate_tokens, normalize_rel_path
+from .token_utils import estimate_tokens, normalize_rel_path, truncate_to_token_budget
 
 BASE_DIR = Path.home() / ".gemini"
 ANTIGRAVITY_DATA_DIR = Path(
@@ -440,6 +440,8 @@ def _read_jsonl_steps(path: Path, after_step: int = -1) -> Tuple[List[Dict[str, 
                 obj = json.loads(line)
             except Exception:
                 continue
+            if not isinstance(obj, dict):
+                continue
             step_idx = obj.get("step_index")
             if not isinstance(step_idx, int):
                 step_idx = idx
@@ -673,7 +675,7 @@ def _apply_budget_gate(
             return cand.strip(), True
 
     error_toks = estimate_tokens(error_block)
-    budget_for_turns = max(500, max_tokens - error_toks - 60)
+    budget_for_turns = max(120, max_tokens - error_toks - 60)
     tail_keep: List[str] = []
     used = 0
     for block in reversed(rendered):
@@ -686,7 +688,19 @@ def _apply_budget_gate(
     tail_keep.reverse()
     omitted_n = len(rendered) - len(tail_keep)
     prefix = f"[... {omitted_n} earlier turns omitted to enforce {max_tokens} token budget ...]\n\n" if omitted_n > 0 else ""
-    return (prefix + "\n\n".join(tail_keep) + error_block).strip(), True
+    out = (prefix + "\n\n".join(tail_keep) + error_block).strip()
+
+    # Final hard-cap safety net for oversized single-turn transcripts while preserving error_block
+    if estimate_tokens(out) > max_tokens and rounds:
+        compact_tail = _render_round(rounds[-1], ultra_compact=True)
+        cand = (prefix + compact_tail + error_block).strip()
+        if estimate_tokens(cand) <= max_tokens:
+            return cand, True
+        avail = max(40, max_tokens - error_toks - estimate_tokens(prefix) - 16)
+        trimmed_turn = truncate_to_token_budget(compact_tail, avail, suffix="\n... [turn trimmed for budget]")
+        return (prefix + trimmed_turn + error_block).strip(), True
+
+    return out, True
 
 
 def dehydrate_transcript(

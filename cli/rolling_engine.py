@@ -58,6 +58,15 @@ def default_state(workspace_root: Path) -> Dict[str, Any]:
     }
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except Exception:
+        return default
+
+
 def load_state(workspace_root: Path) -> Dict[str, Any]:
     state_path = handoff_dir(workspace_root) / STATE_FILE_NAME
     if not state_path.is_file():
@@ -70,20 +79,65 @@ def load_state(workspace_root: Path) -> Dict[str, Any]:
         return default_state(workspace_root)
 
     base = default_state(workspace_root)
-    base.update({k: v for k, v in data.items() if k in base})
-    if not isinstance(base.get("memory"), dict):
-        base["memory"] = {"cold": "", "warm": "", "hot": ""}
-    for tier in ("cold", "warm", "hot"):
-        base["memory"].setdefault(tier, "")
-    if not isinstance(base.get("plan"), dict):
-        base["plan"] = {"completed": [], "current_task": "", "next_steps": []}
-    base["plan"].setdefault("completed", [])
-    base["plan"].setdefault("current_task", "")
-    base["plan"].setdefault("next_steps", [])
-    if not isinstance(base.get("pitfalls"), list):
-        base["pitfalls"] = []
-    if not isinstance(base.get("focus_files"), list):
-        base["focus_files"] = []
+    base["version"] = _safe_int(data.get("version"), 2)
+    base["current_round"] = max(0, _safe_int(data.get("current_round"), 0))
+    base["last_conv_id"] = str(data.get("last_conv_id") or "").strip() if isinstance(data.get("last_conv_id"), str) else ""
+    base["last_step_index"] = _safe_int(data.get("last_step_index"), -1)
+    base["last_commit"] = str(data.get("last_commit") or "").strip() if isinstance(data.get("last_commit"), str) else ""
+    base["updated_at"] = max(0, _safe_int(data.get("updated_at"), 0))
+
+    raw_mem = data.get("memory") if isinstance(data.get("memory"), dict) else {}
+    base["memory"] = {
+        tier: (raw_mem.get(tier) if isinstance(raw_mem.get(tier), str) else "")
+        for tier in ("cold", "warm", "hot")
+    }
+
+    raw_plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+    raw_completed = raw_plan.get("completed") if isinstance(raw_plan.get("completed"), list) else []
+    raw_next = raw_plan.get("next_steps") if isinstance(raw_plan.get("next_steps"), list) else []
+    base["plan"] = {
+        "completed": [str(x).strip() for x in raw_completed if isinstance(x, str) and x.strip()],
+        "current_task": raw_plan.get("current_task").strip() if isinstance(raw_plan.get("current_task"), str) else "",
+        "next_steps": [str(x).strip() for x in raw_next if isinstance(x, str) and x.strip()],
+    }
+
+    raw_pitfalls = data.get("pitfalls") if isinstance(data.get("pitfalls"), list) else []
+    clean_pitfalls: List[Dict[str, Any]] = []
+    for p in raw_pitfalls:
+        if not isinstance(p, dict):
+            continue
+        rule = p.get("rule")
+        if not isinstance(rule, str) or not rule.strip():
+            continue
+        scope = "global" if p.get("scope") == "global" else "file"
+        raw_files = p.get("files") if isinstance(p.get("files"), list) else []
+        clean_pitfalls.append({
+            "id": str(p.get("id") or f"p_{len(clean_pitfalls) + 1:02d}"),
+            "scope": scope,
+            "files": [] if scope == "global" else [normalize_rel_path(str(f)) for f in raw_files if isinstance(f, str) and f.strip()],
+            "rule": rule.strip(),
+            "pinned": bool(p.get("pinned", False)),
+            "created_round": max(0, _safe_int(p.get("created_round"), base["current_round"])),
+            "last_active_round": max(0, _safe_int(p.get("last_active_round"), base["current_round"])),
+        })
+    base["pitfalls"] = clean_pitfalls
+
+    raw_focus = data.get("focus_files") if isinstance(data.get("focus_files"), list) else []
+    clean_focus: List[Dict[str, str]] = []
+    seen_ff = set()
+    for item in raw_focus:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+            rel = normalize_rel_path(item["path"])
+            if rel and rel not in seen_ff:
+                seen_ff.add(rel)
+                reason = item.get("reason") if isinstance(item.get("reason"), str) else ""
+                clean_focus.append({"path": rel, "reason": reason.strip()})
+        elif isinstance(item, str) and item.strip():
+            rel = normalize_rel_path(item)
+            if rel and rel not in seen_ff:
+                seen_ff.add(rel)
+                clean_focus.append({"path": rel, "reason": ""})
+    base["focus_files"] = clean_focus
     return base
 
 

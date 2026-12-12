@@ -35,14 +35,14 @@ if not defined PY_EXE (
 rem 4. Execute resolved real Python 3 with UTF-8 mode
 if defined PY_EXE (
     "%PY_EXE%" -X utf8 %*
-    exit /b %ERRORLEVEL%
+    exit /b !ERRORLEVEL!
 )
 
 rem 5. Final fallback: Windows Python launcher (py -3)
 where py >nul 2>&1
 if not errorlevel 1 (
     py -3 -X utf8 %*
-    exit /b %ERRORLEVEL%
+    exit /b !ERRORLEVEL!
 )
 
 echo [antigravity-dev-helper] Error: No real Python 3 interpreter found. 1>&2

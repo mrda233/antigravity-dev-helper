@@ -129,6 +129,10 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": f"Failed to parse delta JSON ({delta_path}): {exc}"})
         return 1
 
+    if not isinstance(delta_raw, dict):
+        _emit({"ok": False, "error": f"Invalid delta JSON ({delta_path}): root must be a JSON object"})
+        return 1
+
     state = rolling_engine.load_state(ws)
     meta = rolling_engine.load_pending_meta(ws) or {}
     # Always refresh live probe on assemble unless --use-cached-probe
@@ -137,16 +141,20 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
     conv_id = args.conv_id or meta.get("conv_id") or ""
     last_step = int(meta.get("last_step_index", -1))
 
-    roll = rolling_engine.apply_delta_and_roll(
-        workspace_root=ws,
-        state=state,
-        delta_raw=delta_raw,
-        probe_data=probe_data,
-        conv_id=conv_id,
-        last_step_index=last_step,
-        ttl_rounds=args.ttl_rounds,
-        dry_run=args.dry_run,
-    )
+    try:
+        roll = rolling_engine.apply_delta_and_roll(
+            workspace_root=ws,
+            state=state,
+            delta_raw=delta_raw,
+            probe_data=probe_data,
+            conv_id=conv_id,
+            last_step_index=last_step,
+            ttl_rounds=args.ttl_rounds,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": f"Invalid delta.json schema ({delta_path}): {exc}"})
+        return 1
 
     built = handoff_builder.build_handoff_markdown(
         state=roll["state"],

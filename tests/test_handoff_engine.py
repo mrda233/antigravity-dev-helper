@@ -583,5 +583,352 @@ class TestHardBudgetTrimAndTwoStageCLI(unittest.TestCase):
                     os.environ["HANDOFF_API_KEY"] = prev_k
 
 
+class TestPhase4EdgeCasesAndStress(unittest.TestCase):
+    """Isolated Phase 4 boundary & stress regression tests (never touches real .handoff/)."""
+
+    def test_empty_workspace_probe_prepare_assemble_and_mcp_dashboard(self) -> None:
+        from scripts.mcp_server import DevHandoffServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "empty_ws"
+            ws.mkdir()
+            data_dir = Path(tmp) / "mcp_data"
+
+            probe = env_probe.probe_workspace(ws)
+            self.assertFalse(probe["git"]["is_git_repo"])
+            self.assertEqual(probe["shallow_tree"], [])
+            self.assertEqual(probe["tech_stack"]["stacks"], [])
+            self.assertEqual(probe["changed_files"], [])
+
+            # Stage 1: prepare on completely empty workspace with missing transcript
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = cli_main.main(["prepare", "--workspace", str(ws)])
+            self.assertEqual(rc1, 0)
+            prep = json.loads(buf1.getvalue())
+            self.assertTrue(prep["ok"])
+            self.assertFalse(prep["git_exclude_ok"])
+
+            # Stage 2: write minimal delta.json and assemble
+            Path(prep["delta_path"]).write_text(
+                json.dumps({
+                    "round_hot": "Initialized empty workspace; awaiting first files.",
+                    "promoted_warm": None,
+                    "merged_cold": "",
+                    "updated_plan": {
+                        "completed": [],
+                        "current_task": "Scaffold project",
+                        "next_steps": ["Create initial module"],
+                    },
+                    "pitfall_ops": {"add": [], "merge": [], "retire": []},
+                    "focus_files": [],
+                }),
+                encoding="utf-8",
+            )
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main.main(["assemble", "--workspace", str(ws)])
+            self.assertEqual(rc2, 0)
+            asm = json.loads(buf2.getvalue())
+            self.assertTrue(asm["ok"])
+            self.assertTrue(asm["within_budget"])
+            self.assertLessEqual(asm["total_tokens_est"], 4000)
+
+            handoff_md = (ws / ".handoff" / "HANDOFF.md").read_text(encoding="utf-8")
+            self.assertIn("not a Git repository", handoff_md)
+            self.assertIn("empty workspace", handoff_md)
+
+            # MCP dashboard must render cleanly on empty non-Git workspace
+            plugin_root = Path(__file__).resolve().parent.parent
+            server = DevHandoffServer(plugin_root=plugin_root, data_dir=data_dir)
+            dash = server._build_dashboard(ws)
+            self.assertTrue(dash["has_workspace"])
+            self.assertTrue(dash["handoff_exists"])
+            self.assertFalse(dash["git"]["is_git_repo"])
+            self.assertEqual(dash["current_round"], 1)
+
+    def test_non_git_workspace_r1_to_r5_decay_and_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "nongit_repo"
+            (ws / "src").mkdir(parents=True)
+            (ws / "pyproject.toml").write_text("[project]\nname = 'nongit-demo'\n", encoding="utf-8")
+            for fn in ("core.py", "stale.py", "pinned_mod.py", "active.py"):
+                (ws / "src" / fn).write_text(f"def fn_{fn[:-3]}():\n    return 1\n", encoding="utf-8")
+
+            for rnd in range(1, 6):
+                state = rolling_engine.load_state(ws)
+                probe = env_probe.probe_workspace(ws)
+                self.assertFalse(probe["git"]["is_git_repo"])
+                self.assertFalse((ws / ".git").exists())
+
+                if rnd == 1:
+                    delta = {
+                        "round_hot": "R1 non-git baseline across core/stale/pinned_mod.",
+                        "promoted_warm": None,
+                        "merged_cold": "",
+                        "updated_plan": {"completed": ["R1 init"], "current_task": "Build R2", "next_steps": ["Next"]},
+                        "pitfall_ops": {
+                            "add": [
+                                {"scope": "global", "files": [], "rule": "Non-git global invariant."},
+                                {"scope": "file", "files": ["src/stale.py"], "rule": "Stale file trap."},
+                                {"scope": "file", "files": ["src/pinned_mod.py"], "rule": "Pinned file trap."},
+                            ],
+                            "merge": [],
+                            "retire": [],
+                        },
+                        "focus_files": [
+                            {"path": "src/stale.py", "reason": "R1 touch"},
+                            {"path": "src/pinned_mod.py", "reason": "R1 touch"},
+                        ],
+                    }
+                else:
+                    delta = {
+                        "round_hot": f"R{rnd} work focused exclusively on src/active.py.",
+                        "promoted_warm": f"R{rnd - 1} summary.",
+                        "merged_cold": f"Milestones up to R{rnd - 2}." if rnd >= 3 else "",
+                        "updated_plan": {
+                            "completed": [f"R{i}" for i in range(1, rnd)],
+                            "current_task": f"Task R{rnd}",
+                            "next_steps": [f"Step R{rnd + 1}"],
+                        },
+                        "pitfall_ops": {"add": [], "merge": [], "retire": []},
+                        "focus_files": [{"path": "src/active.py", "reason": f"R{rnd} active"}],
+                    }
+
+                roll = rolling_engine.apply_delta_and_roll(
+                    workspace_root=ws,
+                    state=state,
+                    delta_raw=delta,
+                    probe_data=probe,
+                )
+                if rnd == 1:
+                    # Pin p_03 (src/pinned_mod.py) so it is exempt from 4-round TTL
+                    with redirect_stdout(io.StringIO()):
+                        rc_pin = cli_main.main(["pitfall", "pin", "--workspace", str(ws), "--id", "p_03"])
+                    self.assertEqual(rc_pin, 0)
+
+                built = handoff_builder.build_handoff_markdown(
+                    state=roll["state"],
+                    probe_data=probe,
+                    active_pitfalls=roll["active_pitfalls"],
+                    sleeping_pitfalls_count=roll["sleeping_pitfalls_count"],
+                    workspace_root=ws,
+                )
+                handoff_builder.write_handoff_file(ws, built["markdown"])
+                self.assertTrue(built["within_budget"])
+                self.assertLessEqual(built["total_tokens_est"], 4000)
+
+            final_state = rolling_engine.load_state(ws)
+            self.assertEqual(final_state["current_round"], 5)
+            surviving = {p["id"] for p in final_state["pitfalls"]}
+            self.assertIn("p_01", surviving)      # global
+            self.assertNotIn("p_02", surviving)   # unpinned stale -> TTL archived at R5 (5-1 >= 4)
+            self.assertIn("p_03", surviving)      # pinned -> exempt from TTL
+            self.assertTrue((ws / ".handoff" / "archive" / "round_04.md").is_file())
+            self.assertTrue((ws / ".handoff" / "archive" / "pitfalls_archive.md").is_file())
+
+    def test_corrupted_json_resilience_state_delta_meta_and_jsonl(self) -> None:
+        from scripts.mcp_server import DevHandoffServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "corrupt_ws"
+            hdir = ws / ".handoff"
+            hdir.mkdir(parents=True)
+
+            # 1. Completely broken state.json syntax -> clean fallback
+            (hdir / "state.json").write_text("{broken json!!!", encoding="utf-8")
+            st1 = rolling_engine.load_state(ws)
+            self.assertEqual(st1["current_round"], 0)
+            self.assertEqual(st1["pitfalls"], [])
+
+            # 2. Valid JSON state.json with corrupted field types -> sanitized cleanly
+            (hdir / "state.json").write_text(
+                json.dumps({
+                    "current_round": "not-an-int",
+                    "last_step_index": None,
+                    "updated_at": "bad-ts",
+                    "memory": {"cold": 123, "warm": None, "hot": ["list"]},
+                    "plan": {"completed": "not-a-list", "current_task": 99, "next_steps": None},
+                    "pitfalls": [
+                        "not-a-dict",
+                        {"id": "p_01", "scope": "global", "rule": "Keep valid pitfall", "created_round": "oops"},
+                    ],
+                    "focus_files": [123, "src/app.py", {"path": "src/main.py", "reason": None}],
+                }),
+                encoding="utf-8",
+            )
+            st2 = rolling_engine.load_state(ws)
+            self.assertEqual(st2["current_round"], 0)
+            self.assertEqual(st2["last_step_index"], -1)
+            self.assertIsInstance(st2["memory"]["hot"], str)
+            self.assertIsInstance(st2["plan"]["completed"], list)
+            self.assertEqual(len(st2["pitfalls"]), 1)
+            self.assertEqual(st2["pitfalls"][0]["id"], "p_01")
+
+            # CLI render and MCP dashboard must both survive corrupted-type state.json
+            buf_render = io.StringIO()
+            with redirect_stdout(buf_render):
+                rc_render = cli_main.main(["render", "--workspace", str(ws)])
+            self.assertEqual(rc_render, 0)
+            self.assertTrue(json.loads(buf_render.getvalue())["ok"])
+
+            plugin_root = Path(__file__).resolve().parent.parent
+            server = DevHandoffServer(plugin_root=plugin_root, data_dir=Path(tmp) / "mcp_data")
+            dash = server._build_dashboard(ws)
+            self.assertTrue(dash["has_workspace"])
+
+            # 3. Corrupted delta.json variants -> clean exit code 1 + JSON error (no traceback)
+            (hdir / "pending_meta.json").write_text("{corrupt-meta", encoding="utf-8")
+            for bad_payload in ("{invalid json", "[1, 2, 3]", '{"round_hot": ""}'):
+                (hdir / "delta.json").write_text(bad_payload, encoding="utf-8")
+                buf_asm = io.StringIO()
+                with redirect_stdout(buf_asm):
+                    rc_asm = cli_main.main(["assemble", "--workspace", str(ws)])
+                self.assertEqual(rc_asm, 1)
+                err_obj = json.loads(buf_asm.getvalue())
+                self.assertFalse(err_obj["ok"])
+                self.assertTrue(err_obj.get("error"))
+
+            # 4. Corrupted JSONL transcript (truncated JSON + non-dict lines + valid turn)
+            bad_jsonl = ws / "corrupt_transcript.jsonl"
+            bad_jsonl.write_text(
+                "{truncated line\n"
+                "null\n"
+                "12345\n"
+                '["not", "a", "dict"]\n'
+                + json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>Recover gracefully from corrupt JSONL</USER_REQUEST>",
+                }) + "\n"
+                + json.dumps({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Recovered cleanly.",
+                    "tool_calls": [],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            dehyd = chat_dehydrator.dehydrate_transcript(transcript_path=bad_jsonl)
+            self.assertEqual(dehyd["rounds_count"], 1)
+            self.assertIn("Recover gracefully from corrupt JSONL", dehyd["text"])
+
+    def test_extreme_over_4k_handoff_trim_and_huge_single_turn_transcript(self) -> None:
+        # 1. Extreme oversized HANDOFF state + massive probe data -> must enforce <= 4000 AND <= 1200
+        long_path = "packages/very_long_service_name/sub_module_alpha/deep_component"
+        state = {
+            "current_round": 7,
+            "memory": {
+                "cold": "\n".join(f"Cold milestone {i}: architectural note with detailed rationale." for i in range(80)),
+                "warm": "\n".join(f"Warm summary {i}: finalized contract and migration path." for i in range(80)),
+                "hot": (
+                    "Hot detail: unresolved error RuntimeError('MUST_KEEP_HOT_ERROR') at core.py:99.\n"
+                    + "\n".join(f"Hot detail line {i}: verified edge behavior across modules." for i in range(120))
+                ),
+            },
+            "plan": {
+                "completed": [f"Phase {i} " + ("completed summary detail " * 18) for i in range(10)],
+                "current_task": "Finalize Phase 4 stress hardening and release checklist",
+                "next_steps": [f"Next step {i}: " + ("verification action detail " * 20) for i in range(8)],
+            },
+            "focus_files": [
+                {"path": f"{long_path}/mod_{i}.py", "reason": "Critical refactor target " * 12}
+                for i in range(8)
+            ],
+        }
+        probe = {
+            "workspace_root": "C:/repo/extreme_monorepo",
+            "git": {
+                "is_git_repo": True,
+                "branch": "feature/phase4-stress-hardening",
+                "head_commit": "deadbeef",
+                "recent_commits": [f"abc000{i} feat: " + ("very verbose commit message body " * 8) for i in range(5)],
+                "status_short": [f" M {long_path}/dirty_file_{i:02d}.py" for i in range(20)],
+                "status_total": 45,
+                "diff_stat": "\n".join(f" {long_path}/dirty_file_{i:02d}.py | 120 +++++-----" for i in range(15)),
+            },
+            "tech_stack": {"stacks": ["Python", "Node/JS", "TypeScript"], "commands": {"test": "pytest -v", "build": "pnpm build"}},
+            "shallow_tree": [f"dir_{i}/sub_module_{i}.py" for i in range(80)],
+            "file_symbols": [
+                {
+                    "path": f"{long_path}/mod_{i}.py",
+                    "symbols": [{"kind": "def", "name": f"handler_fn_{j}", "start_line": j * 10, "end_line": j * 10 + 9} for j in range(12)],
+                }
+                for i in range(8)
+            ],
+            "changed_files": [f"{long_path}/mod_0.py"],
+        }
+        active_pitfalls = [
+            {"id": "p_01", "scope": "global", "files": [], "rule": "GLOBAL_REDLINE_ONE: never violate budget.", "pinned": True},
+            {"id": "p_02", "scope": "file", "files": [f"{long_path}/mod_0.py"], "rule": "FILE_TRAP_TWO: always validate schema.", "pinned": False},
+        ]
+
+        for budget in (4000, 1200):
+            built = handoff_builder.build_handoff_markdown(
+                state=state,
+                probe_data=probe,
+                active_pitfalls=active_pitfalls,
+                max_tokens=budget,
+                include_guardrails=True,
+            )
+            self.assertTrue(built["within_budget"], f"Exceeded budget {budget}: {built['total_tokens_est']}")
+            self.assertLessEqual(built["total_tokens_est"], budget)
+            self.assertIn("首轮反盲扫纪律", built["markdown"])
+            self.assertIn("GLOBAL_REDLINE_ONE", built["markdown"])
+            self.assertIn("FILE_TRAP_TWO", built["markdown"])
+            self.assertIn("MUST_KEEP_HOT_ERROR", built["markdown"])
+
+        # 2. Huge >300KB transcript including an oversized single turn -> strict budget cap preserved
+        with tempfile.TemporaryDirectory() as tmp:
+            huge_log = Path(tmp) / "huge_transcript.jsonl"
+            huge_code = "```python\n" + "\n".join(f"x_{i} = {i} * 42  # huge assistant code block" for i in range(1200)) + "\n```"
+            steps = [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>" + ("User pasted massive log line.\n" * 600) + "</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "Massive reply:\n" + (huge_code + "\n") * 6,
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": '"pytest"', "toolSummary": '"Run suite"'}}
+                    ],
+                },
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "content": "Command exited with code 1.\nTraceback (most recent call last):\nValueError: HUGE_LOG_FINAL_ERR",
+                },
+            ]
+            huge_log.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+            self.assertGreater(huge_log.stat().st_size, 300_000)
+
+            res = chat_dehydrator.dehydrate_transcript(transcript_path=huge_log, max_tokens=800)
+            self.assertTrue(res["budget_trimmed"])
+            self.assertLessEqual(res["dehydrated_tokens_est"], 800)
+            self.assertGreaterEqual(res["compression_ratio"], 0.90)
+            self.assertIn("HUGE_LOG_FINAL_ERR", res["text"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows run_python.cmd wrapper check")
+    def test_run_python_cmd_propagates_nonzero_exit_code(self) -> None:
+        plugin_root = Path(__file__).resolve().parent.parent
+        wrapper = plugin_root / "scripts" / "run_python.cmd"
+        proc = subprocess.run(
+            ["cmd", "/d", "/c", str(wrapper), "-c", "import sys; sys.exit(7)"],
+            cwd=str(plugin_root),
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(proc.returncode, 7)
+
+
 if __name__ == "__main__":
     unittest.main()

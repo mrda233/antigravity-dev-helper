@@ -1,50 +1,113 @@
-# antigravity-dev-helper
+# antigravity-dev-helper (Dev 助手)
 
-Lightweight local working-memory & low-token handoff engine for multi-session coding in Antigravity 2.0.
+Lightweight local working-memory & low-token handoff engine for multi-session coding in **Antigravity 2.0**, paired with a native MCP App (**Dev 助手**) interactive card gallery and workbench.
 
 ## Architecture Principles
 
-- **Pure Local Working Memory**: Zero cloud services, zero vector databases; human-readable `.handoff/state.json` & `.handoff/HANDOFF.md` per workspace (auto-excluded via `.git/info/exclude`).
-- **Zero Main-Chat Context Pollution**: No always-on MCP tool schemas registered in the main conversation; zero `agy` CLI or Language Server RPC dependencies.
+- **Pure Local Working Memory**: Zero cloud services, zero vector databases. All state lives in human-readable `.handoff/state.json`, `.handoff/HANDOFF.md`, and `.handoff/archive/` inside each workspace, automatically hidden from Git via `.git/info/exclude` (zero `.gitignore` pollution).
+- **Zero Main-Chat Context Pollution**:
+  - Zero `agy` CLI or Language Server RPC dependencies.
+  - The MCP server exposes **only 1 entry tool** (`open_dev_handoff`) to the main conversation; all 10 panel CRUD/dashboard tools (`list_packs`, `get_dashboard`, `set_workspace`, `save_handoff`, `rerender_handoff`, `mutate_pitfall`, `copy_handoff`, `read_archive`, `reset_handoff`, `open_handoff_folder`) strictly declare `visibility: ["app"]`.
+  - Loading a handoff pack into a new session never auto-sends or relies on fragile DOM injection (uses official `updateModelContext()` + clipboard fallback).
 - **Two-Stage Local Pipeline (`prepare` → `delta.json` → `assemble`)**:
-  1. `prepare`: Deterministic Python 3 stdlib probing (Git, tech stack, 2-level tree, changed-file symbol skeletons) + transcript dehydration (`>= 75%` compression, `<= 28k` token gate) → writes `.handoff/pending_brief.md`.
-  2. Agent (via `skills/handoff/SKILL.md`): Reads only `.handoff/pending_brief.md` and outputs structured `.handoff/delta.json`.
-  3. `assemble`: Validates `delta.json`, executes 3-tier rolling (`Hot` → `Warm` → `Cold`, archiving full prior `Hot` to `.handoff/archive/round_XX.md`), runs deterministic pitfall activation & 4-round TTL auto-archiving (`pitfalls_archive.md`), and renders `<= 4,000` token `.handoff/HANDOFF.md`.
+  1. `prepare`: Deterministic Python 3 stdlib probing (Git branch/HEAD/recent commits/expanded dirty status/diff stat, tech stack & commands, 2-level tree, changed-file AST/regex symbol skeletons) + transcript dehydration (`>= 75%` compression, `<= 28k` token gate, preserving user intent & last unresolved error) → writes `.handoff/pending_brief.md`.
+  2. Agent (via `skills/handoff/SKILL.md`): Reads only `.handoff/pending_brief.md` and authors structured `.handoff/delta.json`.
+  3. `assemble`: Validates `delta.json`, executes 3-tier rolling memory (`Hot` → `Warm` → `Cold`, archiving full prior `Hot` to `.handoff/archive/round_XX.md`), runs deterministic pitfall activation & 4-round TTL auto-archiving (`pitfalls_archive.md`), and renders `<= 4,000` token `.handoff/HANDOFF.md`.
+- **Anti-Blind-Scan Guardrails & Hard 4,000-Token Cap**:
+  - `HANDOFF.md` enforces a strict `<= 4,000` token ceiling via deterministic progressive trimming (`2L tree` → `symbol skeletons` → `compact Git/Plan` → `Cold` → `Warm` → `Hot tail` only as last resort), **never** trimming Section 0 anti-blind-scan guardrails or Section 3 active pitfalls.
+- **Scoped Pitfall Lifecycle**:
+  - `global` pitfalls (hard cap: 4, one-in-one-out, pinned items protected) stay active across rounds.
+  - `file` pitfalls activate deterministically only when matching `changed_files ∪ focus_files` (0 token while sleeping), refresh `last_active_round` on wakeup, and auto-archive to `.handoff/archive/pitfalls_archive.md` after 4 inactive rounds unless pinned.
 - **Optional Reserved External API Switch**: Set `HANDOFF_API_URL` + `HANDOFF_API_KEY` (and optional `HANDOFF_API_MODEL`) to enable one-shot `auto` summarization against any OpenAI-compatible endpoint (e.g. DeepSeek), with automatic CLI-only fallback.
 
-## CLI Usage (Windows)
+## Native MCP App: Dev 助手 (v0.2.0)
+
+Registered via `mcp_config.json` with dual UI entry points (`aux_pane` side pane + `global` sidebar):
+
+- **Step 1 — Card Gallery Home**: Auto-discovers workspaces from recent history, `~/.gemini/config/projects/*.json`, and plugin folders containing `.handoff/`. Each card displays the real Antigravity conversation title (decoded via `agyhub_summaries_proto.pb`), Round / Git branch badges, a Token budget gauge with an 80% warning tick, and one-click copy.
+- **Step 2 — Detail Workbench**:
+  - **Handoff Editor**: Markdown preview & inline edit (`Ctrl+S` to save), one-click **Re-render from `state.json`**, and **Mount / Copy** for new-session continuation.
+  - **Pitfall Manager**: Distinguishes Active vs. Sleeping pitfalls with remaining TTL, plus one-click Pin/Unpin, Add, and Archive.
+  - **Archive & Maintenance**: Read-only viewer for `round_XX.md` and `pitfalls_archive.md`, open `.handoff/` folder, and safe backup-before-reset.
+  - **Navigation**: `Esc` or in-page back buttons return to the card gallery; `--host-top-inset` reserves top safe area in global view.
+
+## Workflow Usage
+
+### 1. Generate / Roll a Handoff Pack (Skill)
+In an active coding conversation, invoke the `dev-handoff` skill (or ask the agent to generate a dev handoff). The agent runs `prepare`, distills `.handoff/pending_brief.md` into `.handoff/delta.json`, and runs `assemble` to produce `.handoff/HANDOFF.md` (`<= 4,000` tokens).
+
+### 2. Continue in a Fresh Session
+Open **Dev 助手** from the sidebar / side pane, copy (or mount) the target workspace's `HANDOFF.md`, and paste it into the new conversation. Section 0 instructs the new agent to align in 3–5 lines first and perform narrow line-sliced reads only, avoiding full-repo blind scans.
+
+### 3. CLI Reference (Windows)
+
+Always invoke via `scripts\run_python.cmd` on Windows (automatically resolves a real Python 3 interpreter, skips the Microsoft Store `WindowsApps` stub, enables `-X utf8`, and propagates non-zero exit codes):
 
 ```powershell
-scripts\run_python.cmd cli\main.py prepare --workspace <path> [--conv-id <uuid>]
+# Two-stage primary pipeline
+scripts\run_python.cmd cli\main.py prepare --workspace <path> [--conv-id <uuid>] [--transcript <jsonl>]
 scripts\run_python.cmd cli\main.py assemble --workspace <path> [--delta <path>\.handoff\delta.json]
+
+# Deterministic probing & transcript dehydration
 scripts\run_python.cmd cli\main.py probe --workspace <path>
-scripts\run_python.cmd cli\main.py dehydrate --conv-id <uuid>
-scripts\run_python.cmd cli\main.py render --workspace <path>
+scripts\run_python.cmd cli\main.py dehydrate --conv-id <uuid> [--max-tokens 28000]
+
+# Re-render HANDOFF.md from existing state.json + live probe
+scripts\run_python.cmd cli\main.py render --workspace <path> [--max-tokens 4000]
+
+# Pitfall management (list | pin | unpin | add | retire)
 scripts\run_python.cmd cli\main.py pitfall list --workspace <path>
+scripts\run_python.cmd cli\main.py pitfall pin --workspace <path> --id p_01
+
+# Search local Antigravity conversations by title
 scripts\run_python.cmd cli\main.py search --query <keyword>
+```
+
+## Edge-Case Resilience
+
+Verified by isolated unit & stress tests (`tests/test_handoff_engine.py`, `tests/test_mcp_server.py`, `tests/test_cli_smoke.py`):
+
+- **Non-Git & Empty Workspaces**: Cleanly skips Git operations without creating `.git/`, renders explicit non-Git and `(empty workspace)` markers, and supports full R1→R5 rolling & MCP dashboard rendering.
+- **Corrupted JSON / JSONL Recovery**: Malformed or type-corrupted `state.json`, `pending_meta.json`, `prefs.json`, and broken/non-object JSONL transcript lines degrade safely; invalid `delta.json` returns structured JSON error output with exit code `1`.
+- **Extreme Budget Stress**: Oversized Git status/diff/plan payloads and >300 KB single-turn transcripts are deterministically bounded within `max_tokens` while preserving Section 0 guardrails, active pitfalls, and unresolved error tracebacks.
+
+## Running Tests
+
+```powershell
+scripts\run_python.cmd -m unittest discover -s tests -v
 ```
 
 ## Layout
 
 ```text
 antigravity-dev-helper/
-├── plugin.json
+├── plugin.json                 # Plugin manifest ("Dev 助手", v0.2.0)
+├── mcp_config.json             # Local stdio MCP App server registration
+├── assets/
+│   └── logo.svg                # Blue-cyan gradient terminal icon
 ├── scripts/
-│   └── run_python.cmd
+│   ├── run_python.cmd          # Windows real-Python3 wrapper (UTF-8 + exit code)
+│   └── mcp_server.py           # Pure-stdlib JSON-RPC 2.0 MCP App backend
 ├── skills/
 │   └── handoff/
-│       └── SKILL.md
+│       └── SKILL.md            # Two-stage dev-handoff Skill protocol
 ├── cli/
-│   ├── main.py
-│   ├── token_utils.py
-│   ├── env_probe.py
-│   ├── chat_dehydrator.py
-│   ├── rolling_engine.py
-│   ├── pitfall_manager.py
-│   ├── handoff_builder.py
+│   ├── main.py                 # CLI entrypoint (prepare/assemble/probe/dehydrate/render/pitfall/search/auto)
+│   ├── token_utils.py          # Token estimator, atomic I/O, .git/info/exclude guard
+│   ├── env_probe.py            # Git, stack, 2L tree, Python/TS/JS/Go/Rust symbol probe
+│   ├── chat_dehydrator.py      # Transcript reader, protobuf title decoder & dehydrator
+│   ├── rolling_engine.py       # 3-tier Hot/Warm/Cold rolling state machine
+│   ├── pitfall_manager.py      # Global/file pitfall activation, cap & 4-round TTL
+│   ├── handoff_builder.py      # Section 0~4 renderer & <=4,000 token hard budget gate
 │   └── prompts/
-│       └── rolling_summary.txt
+│       └── rolling_summary.txt # Structured delta.json prompt contract
+├── ui/
+│   ├── handoff_app.html        # Self-contained bundled MCP App UI (ext-apps)
+│   └── src/
+│       ├── template.html       # UI HTML/CSS source
+│       └── app.js              # Card gallery & detail workbench source
 └── tests/
-    ├── test_cli_smoke.py
-    └── test_handoff_engine.py
+    ├── test_cli_smoke.py       # Module/CLI smoke checks
+    ├── test_handoff_engine.py  # Phase 1, 2 & 4 rolling/pitfall/budget/edge-case stress tests
+    └── test_mcp_server.py      # MCP protocol, visibility redline & stdio subprocess tests
 ```
