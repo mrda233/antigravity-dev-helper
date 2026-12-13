@@ -29,11 +29,11 @@ if __package__ in (None, ""):
     if _PLUGIN_ROOT not in sys.path:
         sys.path.insert(0, _PLUGIN_ROOT)
     from cli import __version__
-    from cli import chat_dehydrator, env_probe, handoff_builder, pitfall_manager, rolling_engine
+    from cli import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, rolling_engine
     from cli.token_utils import ensure_git_exclude, normalize_rel_path
 else:
     from . import __version__
-    from . import chat_dehydrator, env_probe, handoff_builder, pitfall_manager, rolling_engine
+    from . import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, rolling_engine
     from .token_utils import ensure_git_exclude, normalize_rel_path
 
 
@@ -163,6 +163,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         sleeping_pitfalls_count=roll["sleeping_pitfalls_count"],
         workspace_root=ws,
         max_tokens=args.max_tokens,
+        host_env_budget=args.host_env_budget,
         include_guardrails=not args.no_guardrails,
     )
 
@@ -182,7 +183,11 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
         "newly_archived_pitfalls_count": len(roll["newly_archived_pitfalls"]),
         "active_pitfalls_count": built["active_pitfalls_count"],
         "sleeping_pitfalls_count": built["sleeping_pitfalls_count"],
+        "core_tokens_est": built["core_tokens_est"],
+        "host_env_tokens_est": built["host_env_tokens_est"],
+        "host_env_budget": built["host_env_budget"],
         "total_tokens_est": built["total_tokens_est"],
+        "total_max_tokens": built["total_max_tokens"],
         "within_budget": built["within_budget"],
         "trim_applied": built["trim_applied"],
         "token_breakdown": built["token_breakdown"],
@@ -206,6 +211,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         sleeping_pitfalls_count=sleeping_cnt,
         workspace_root=ws,
         max_tokens=args.max_tokens,
+        host_env_budget=args.host_env_budget,
         include_guardrails=not args.no_guardrails,
     )
     out_path = str(handoff_builder.write_handoff_file(ws, built["markdown"]))
@@ -214,7 +220,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "stage": "render",
         "handoff_path": out_path,
         "current_round": state.get("current_round", 0),
+        "core_tokens_est": built["core_tokens_est"],
+        "host_env_tokens_est": built["host_env_tokens_est"],
+        "host_env_budget": built["host_env_budget"],
         "total_tokens_est": built["total_tokens_est"],
+        "total_max_tokens": built["total_max_tokens"],
         "within_budget": built["within_budget"],
         "trim_applied": built["trim_applied"],
         "token_breakdown": built["token_breakdown"],
@@ -308,6 +318,264 @@ def _cmd_pitfall(args: argparse.Namespace) -> int:
     return 1
 
 
+def _maybe_rerender_handoff(ws: Path) -> Optional[Dict[str, Any]]:
+    state_path = rolling_engine.handoff_dir(ws) / rolling_engine.STATE_FILE_NAME
+    if not state_path.is_file():
+        return None
+    state = rolling_engine.load_state(ws)
+    probe_data = env_probe.probe_workspace(ws)
+    focus_paths = [f["path"] for f in (state.get("focus_files") or []) if isinstance(f, dict) and f.get("path")]
+    targets = focus_paths + list(probe_data.get("changed_files") or [])
+    active_pitfalls, sleeping_cnt = pitfall_manager.select_active_pitfalls(state.get("pitfalls") or [], targets)
+    built = handoff_builder.build_handoff_markdown(
+        state=state,
+        probe_data=probe_data,
+        active_pitfalls=active_pitfalls,
+        sleeping_pitfalls_count=sleeping_cnt,
+        workspace_root=ws,
+    )
+    out_path = str(handoff_builder.write_handoff_file(ws, built["markdown"]))
+    return {
+        "handoff_path": out_path,
+        "core_tokens_est": built["core_tokens_est"],
+        "host_env_tokens_est": built["host_env_tokens_est"],
+        "total_tokens_est": built["total_tokens_est"],
+    }
+
+
+def _cmd_env_profile(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    profile_path = env_profile.get_profile_path()
+    prof = env_profile.load_profile(profile_path)
+
+    if args.action == "show":
+        probe_data = env_probe.probe_workspace(ws) if ws.is_dir() else {"tech_stack": {}, "git": {"is_git_repo": False}}
+        resolved = env_profile.resolve_host_env(
+            ws,
+            tech_stack=probe_data.get("tech_stack"),
+            is_git_repo=bool((probe_data.get("git") or {}).get("is_git_repo")),
+            profile=prof,
+            profile_path=profile_path,
+        )
+        rendered = env_profile.render_host_env_markdown(resolved, max_tokens=args.host_env_budget)
+        _emit({
+            "ok": True,
+            "action": "show",
+            "profile_path": str(profile_path),
+            "profile_exists": profile_path.is_file(),
+            "profile": prof,
+            "resolved_preview": {
+                "workspace": str(ws),
+                "git_identity": resolved["git_identity"],
+                "active_count": len(resolved["active_items"]),
+                "sleeping_count": resolved["sleeping_count"],
+                "host_env_tokens_est": rendered["tokens_est"],
+                "host_env_budget": args.host_env_budget,
+                "trimmed": rendered["trimmed"],
+                "markdown": rendered["markdown"],
+            },
+        })
+        return 0
+
+    if args.action == "init":
+        is_git = (ws / ".git").exists() if ws.is_dir() else False
+        rt = env_profile.probe_host_runtime(ws, is_git_repo=is_git)
+        if args.force:
+            prof = env_profile.default_profile()
+        existing_ids = {e["id"] for e in prof.get("entries") or []}
+        added: List[str] = []
+
+        # Default Git identity from detected effective/global config if not already set
+        eff_git = (rt.get("git") or {}).get("identity_effective") or {}
+        cur_gid = prof.get("git_identity_default") or {}
+        if (not cur_gid.get("name") and eff_git.get("name")) or args.force:
+            prof["git_identity_default"] = {
+                "name": eff_git.get("name") or cur_gid.get("name") or "",
+                "email": eff_git.get("email") or cur_gid.get("email") or "",
+            }
+
+        py_rt = rt.get("python") or {}
+        if py_rt.get("executable") and ("env_python" not in existing_ids or args.force):
+            stub_note = "系统默认 python 指向 WindowsApps 空壳，" if py_rt.get("is_windowsapps_stub") else ""
+            prof, _, _ = env_profile.upsert_entry(
+                prof,
+                category="Python",
+                value=f"{stub_note}本机真实可用解释器为 {py_rt['executable']}",
+                entry_id="env_python",
+                scope="always",
+                pinned=True,
+            )
+            added.append("env_python")
+
+        git_rt = rt.get("git") or {}
+        if (git_rt.get("proxy") or "manager" in (git_rt.get("credential_helper") or "").lower()) and (
+            "env_git_push" not in existing_ids or args.force
+        ):
+            parts: List[str] = []
+            if git_rt.get("proxy"):
+                parts.append(f"代理 {git_rt['proxy']}（后台推送带 -c http.proxy={git_rt['proxy']}）")
+            if "manager" in (git_rt.get("credential_helper") or "").lower():
+                parts.append("凭证助手 GCM（后台推送带 GCM_INTERACTIVE=never 避免卡死）")
+            prof, _, _ = env_profile.upsert_entry(
+                prof,
+                category="Git 推送",
+                value="；".join(parts),
+                entry_id="env_git_push",
+                scope="always",
+                pinned=True,
+            )
+            added.append("env_git_push")
+
+        saved_path = env_profile.save_profile(prof, profile_path)
+        rerendered = _maybe_rerender_handoff(ws) if args.render else None
+        _emit({
+            "ok": True,
+            "action": "init",
+            "profile_path": str(saved_path),
+            "detected_entries": added,
+            "profile": prof,
+            "rerendered": rerendered,
+        })
+        return 0
+
+    if args.action == "set":
+        if not args.category or not args.value:
+            _emit({"ok": False, "error": "--category and --value are required for env-profile set"})
+            return 1
+        pinned_arg: Optional[bool] = True if args.pinned else (False if args.no_pinned else None)
+        enabled_arg: Optional[bool] = False if args.disabled else None
+        try:
+            prof, entry, op = env_profile.upsert_entry(
+                prof,
+                category=args.category,
+                value=args.value,
+                entry_id=args.entry_id,
+                scope=args.scope,
+                pinned=pinned_arg,
+                enabled=enabled_arg,
+            )
+        except ValueError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        saved_path = env_profile.save_profile(prof, profile_path)
+        rerendered = _maybe_rerender_handoff(ws) if args.render else None
+        _emit({
+            "ok": True,
+            "action": "set",
+            "operation": op,
+            "profile_path": str(saved_path),
+            "entry": entry,
+            "rerendered": rerendered,
+        })
+        return 0
+
+    if args.action == "set-git-identity":
+        if not args.name and not args.email:
+            _emit({"ok": False, "error": "Provide at least --name or --email for set-git-identity"})
+            return 1
+        cur = dict(prof.get("git_identity_default") or {})
+        if args.name is not None:
+            cur["name"] = args.name.strip()
+        if args.email is not None:
+            cur["email"] = args.email.strip()
+        prof["git_identity_default"] = cur
+        saved_path = env_profile.save_profile(prof, profile_path)
+        rerendered = _maybe_rerender_handoff(ws) if args.render else None
+        _emit({
+            "ok": True,
+            "action": "set-git-identity",
+            "profile_path": str(saved_path),
+            "git_identity_default": cur,
+            "rerendered": rerendered,
+        })
+        return 0
+
+    if args.action == "remove":
+        if not args.entry_id:
+            _emit({"ok": False, "error": "--id is required for remove"})
+            return 1
+        prof, removed = env_profile.remove_entry(prof, args.entry_id)
+        if not removed:
+            _emit({"ok": False, "error": f"Host env entry '{args.entry_id}' not found"})
+            return 1
+        saved_path = env_profile.save_profile(prof, profile_path)
+        rerendered = _maybe_rerender_handoff(ws) if args.render else None
+        _emit({
+            "ok": True,
+            "action": "remove",
+            "profile_path": str(saved_path),
+            "removed": removed,
+            "rerendered": rerendered,
+        })
+        return 0
+
+    if args.action in ("enable", "disable", "pin", "unpin"):
+        if not args.entry_id:
+            _emit({"ok": False, "error": f"--id is required for {args.action}"})
+            return 1
+        kw: Dict[str, Optional[bool]] = {}
+        if args.action in ("enable", "disable"):
+            kw["enabled"] = args.action == "enable"
+        else:
+            kw["pinned"] = args.action == "pin"
+        prof, target = env_profile.set_entry_flag(prof, args.entry_id, **kw)
+        if not target:
+            _emit({"ok": False, "error": f"Host env entry '{args.entry_id}' not found"})
+            return 1
+        saved_path = env_profile.save_profile(prof, profile_path)
+        rerendered = _maybe_rerender_handoff(ws) if args.render else None
+        _emit({
+            "ok": True,
+            "action": args.action,
+            "profile_path": str(saved_path),
+            "entry": target,
+            "rerendered": rerendered,
+        })
+        return 0
+
+    return 1
+
+
+def _cmd_git_identity(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    if args.action == "show":
+        prof = env_profile.load_profile()
+        rt = env_profile.probe_host_runtime(ws, is_git_repo=True)
+        resolved = env_profile.resolve_git_identity(rt["git"], prof)
+        _emit({
+            "ok": True,
+            "action": "show",
+            "workspace": str(ws),
+            "effective_identity": resolved,
+            "repo_local": rt["git"]["identity_local"],
+            "profile_default": prof.get("git_identity_default") or {},
+            "git_effective": rt["git"]["identity_effective"],
+        })
+        return 0
+
+    if args.action == "set":
+        res = env_profile.set_repo_git_identity(ws, name=args.name, email=args.email)
+        if not res.get("ok"):
+            _emit(res)
+            return 1
+        if args.render:
+            res["rerendered"] = _maybe_rerender_handoff(ws)
+        _emit(res)
+        return 0
+
+    if args.action == "reset":
+        res = env_profile.reset_repo_git_identity(ws)
+        if not res.get("ok"):
+            _emit(res)
+            return 1
+        if args.render:
+            res["rerendered"] = _maybe_rerender_handoff(ws)
+        _emit(res)
+        return 0
+
+    return 1
+
+
 def _cmd_auto(args: argparse.Namespace) -> int:
     """
     Optional one-shot command using reserved HANDOFF_API_URL + HANDOFF_API_KEY env vars.
@@ -359,6 +627,7 @@ def _cmd_auto(args: argparse.Namespace) -> int:
         sleeping_pitfalls_count=roll["sleeping_pitfalls_count"],
         workspace_root=ws,
         max_tokens=args.max_tokens,
+        host_env_budget=args.host_env_budget,
         include_guardrails=not args.no_guardrails,
     )
     handoff_path = str(handoff_builder.write_handoff_file(ws, built["markdown"]))
@@ -370,7 +639,10 @@ def _cmd_auto(args: argparse.Namespace) -> int:
         "api_note": api_error,
         "current_round": roll["state"]["current_round"],
         "handoff_path": handoff_path,
+        "core_tokens_est": built["core_tokens_est"],
+        "host_env_tokens_est": built["host_env_tokens_est"],
         "total_tokens_est": built["total_tokens_est"],
+        "total_max_tokens": built["total_max_tokens"],
         "within_budget": built["within_budget"],
     })
     return 0
@@ -405,7 +677,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--delta", type=Path, default=None, help="Path to delta.json (default: <workspace>/.handoff/delta.json).")
     p_asm.add_argument("--conv-id", type=str, default=None, help="Override conversation UUID recorded in state.json.")
     p_asm.add_argument("--ttl-rounds", type=int, default=pitfall_manager.DEFAULT_TTL_ROUNDS, help="Inactive rounds before auto-archiving unpinned pitfalls.")
-    p_asm.add_argument("--max-tokens", type=int, default=handoff_builder.DEFAULT_MAX_TOKENS, help="Hard token budget for HANDOFF.md.")
+    p_asm.add_argument("--max-tokens", type=int, default=handoff_builder.DEFAULT_MAX_TOKENS, help="Hard token budget for core HANDOFF.md sections (default 4000).")
+    p_asm.add_argument("--host-env-budget", type=int, default=handoff_builder.DEFAULT_HOST_ENV_BUDGET, help="Independent token budget for persistent Host Env block (default 500).")
     p_asm.add_argument("--no-guardrails", action="store_true", help="Omit Section 0 anti-blind-scan discipline.")
     p_asm.add_argument("--use-cached-probe", action="store_true", help="Reuse probe_data from pending_meta.json instead of re-probing.")
     p_asm.add_argument("--dry-run", action="store_true", help="Compute state transition without writing files.")
@@ -430,9 +703,37 @@ def build_parser() -> argparse.ArgumentParser:
     # render
     p_ren = sub.add_parser("render", help="Re-render .handoff/HANDOFF.md from existing state.json + live probe.")
     p_ren.add_argument("--workspace", type=Path, default=Path.cwd(), help="Target workspace root.")
-    p_ren.add_argument("--max-tokens", type=int, default=handoff_builder.DEFAULT_MAX_TOKENS, help="Hard token budget.")
+    p_ren.add_argument("--max-tokens", type=int, default=handoff_builder.DEFAULT_MAX_TOKENS, help="Hard token budget for core sections (default 4000).")
+    p_ren.add_argument("--host-env-budget", type=int, default=handoff_builder.DEFAULT_HOST_ENV_BUDGET, help="Independent token budget for Host Env block (default 500).")
     p_ren.add_argument("--no-guardrails", action="store_true", help="Omit Section 0 guardrails.")
     p_ren.set_defaults(func=_cmd_render)
+
+    # env-profile (user-level cross-project persistent host environment)
+    p_env = sub.add_parser("env-profile", help="Inspect or manage user-level persistent Host Env profile (<=500 tok independent budget).")
+    p_env.add_argument("action", choices=("show", "init", "set", "set-git-identity", "remove", "enable", "disable", "pin", "unpin"), help="Host env action.")
+    p_env.add_argument("--workspace", type=Path, default=Path.cwd(), help="Workspace root for live stack preview / optional --render.")
+    p_env.add_argument("--id", dest="entry_id", type=str, default=None, help="Entry ID (e.g. env_python, env_java, env_cpp).")
+    p_env.add_argument("--category", type=str, default=None, help="Category label for 'set' (e.g. Python, Git 推送, Java, C++, Node).")
+    p_env.add_argument("--value", type=str, default=None, help="Concise environment description for 'set'.")
+    p_env.add_argument("--scope", type=str, default="always", help="Activation scope: 'always' (default) or 'stack:java', 'stack:cpp,c', etc.")
+    p_env.add_argument("--pinned", action="store_true", help="Pin entry as highest priority inside the 500-token Host Env budget.")
+    p_env.add_argument("--no-pinned", action="store_true", help="Unpin entry on 'set'.")
+    p_env.add_argument("--disabled", action="store_true", help="Create/update entry as disabled.")
+    p_env.add_argument("--name", type=str, default=None, help="Default Git user.name for 'set-git-identity'.")
+    p_env.add_argument("--email", type=str, default=None, help="Default Git user.email for 'set-git-identity'.")
+    p_env.add_argument("--force", action="store_true", help="Overwrite existing entries during 'init'.")
+    p_env.add_argument("--host-env-budget", type=int, default=handoff_builder.DEFAULT_HOST_ENV_BUDGET, help="Preview budget for 'show' (default 500).")
+    p_env.add_argument("--render", action="store_true", help="Immediately re-render <workspace>/.handoff/HANDOFF.md if state.json exists.")
+    p_env.set_defaults(func=_cmd_env_profile)
+
+    # git-identity (repo-local Git commit identity override > profile default > git global)
+    p_gid = sub.add_parser("git-identity", help="Inspect or override repo-local Git commit identity (takes priority over profile default).")
+    p_gid.add_argument("action", choices=("show", "set", "reset"), help="Git identity action.")
+    p_gid.add_argument("--workspace", type=Path, default=Path.cwd(), help="Target Git workspace root.")
+    p_gid.add_argument("--name", type=str, default=None, help="Repo-local git user.name for 'set'.")
+    p_gid.add_argument("--email", type=str, default=None, help="Repo-local git user.email for 'set'.")
+    p_gid.add_argument("--render", action="store_true", help="Immediately re-render <workspace>/.handoff/HANDOFF.md if state.json exists.")
+    p_gid.set_defaults(func=_cmd_git_identity)
 
     # pitfall
     p_pit = sub.add_parser("pitfall", help="Inspect or manage pitfalls in .handoff/state.json.")
@@ -460,6 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--model", type=str, default=None, help="Optional model override (defaults to HANDOFF_API_MODEL).")
     p_auto.add_argument("--ttl-rounds", type=int, default=pitfall_manager.DEFAULT_TTL_ROUNDS)
     p_auto.add_argument("--max-tokens", type=int, default=handoff_builder.DEFAULT_MAX_TOKENS)
+    p_auto.add_argument("--host-env-budget", type=int, default=handoff_builder.DEFAULT_HOST_ENV_BUDGET)
     p_auto.add_argument("--dehydrate-max-tokens", type=int, default=28000)
     p_auto.add_argument("--no-guardrails", action="store_true")
     p_auto.set_defaults(func=_cmd_auto)

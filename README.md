@@ -7,14 +7,16 @@ Lightweight local working-memory & low-token handoff engine for multi-session co
 - **Pure Local Working Memory**: Zero cloud services, zero vector databases. All state lives in human-readable `.handoff/state.json`, `.handoff/HANDOFF.md`, and `.handoff/archive/` inside each workspace, automatically hidden from Git via `.git/info/exclude` (zero `.gitignore` pollution).
 - **Zero Main-Chat Context Pollution**:
   - Zero `agy` CLI or Language Server RPC dependencies.
-  - The MCP server exposes **only 1 entry tool** (`open_dev_handoff`) to the main conversation; all 10 panel CRUD/dashboard tools (`list_packs`, `get_dashboard`, `set_workspace`, `save_handoff`, `rerender_handoff`, `mutate_pitfall`, `copy_handoff`, `read_archive`, `reset_handoff`, `open_handoff_folder`) strictly declare `visibility: ["app"]`.
+  - The MCP server exposes **only 1 entry tool** (`open_dev_handoff`) to the main conversation; all 13 panel CRUD/dashboard/host-env tools (`list_packs`, `get_dashboard`, `set_workspace`, `save_handoff`, `rerender_handoff`, `mutate_pitfall`, `copy_handoff`, `read_archive`, `reset_handoff`, `open_handoff_folder`, `get_host_env`, `mutate_host_env`, `mutate_repo_git_identity`) strictly declare `visibility: ["app"]`.
   - Loading a handoff pack into a new session never auto-sends or relies on fragile DOM injection (uses official `updateModelContext()` + clipboard fallback).
 - **Two-Stage Local Pipeline (`prepare` → `delta.json` → `assemble`)**:
   1. `prepare`: Deterministic Python 3 stdlib probing (Git branch/HEAD/recent commits/expanded dirty status/diff stat, tech stack & commands, 2-level tree, changed-file AST/regex symbol skeletons) + transcript dehydration (`>= 75%` compression, `<= 28k` token gate, preserving user intent & last unresolved error) → writes `.handoff/pending_brief.md`.
   2. Agent (via `skills/handoff/SKILL.md`): Reads only `.handoff/pending_brief.md` and authors structured `.handoff/delta.json`.
   3. `assemble`: Validates `delta.json`, executes 3-tier rolling memory (`Hot` → `Warm` → `Cold`, archiving full prior `Hot` to `.handoff/archive/round_XX.md`), runs deterministic pitfall activation & 4-round TTL auto-archiving (`pitfalls_archive.md`), and renders `<= 4,000` token `.handoff/HANDOFF.md`.
-- **Anti-Blind-Scan Guardrails & Hard 4,000-Token Cap**:
-  - `HANDOFF.md` enforces a strict `<= 4,000` token ceiling via deterministic progressive trimming (`2L tree` → `symbol skeletons` → `compact Git/Plan` → `Cold` → `Warm` → `Hot tail` only as last resort), **never** trimming Section 0 anti-blind-scan guardrails or Section 3 active pitfalls.
+- **Dual-Budget Isolation (`<= 4,000` Core + `<= 500` Host Env = `<= 4,500` Total)**:
+  - Core project sections (`Section 0~4` without Host Env) enforce a strict `<= 4,000` token ceiling via deterministic progressive trimming (`2L tree` → `symbol skeletons` → `compact Git/Plan` → `Cold` → `Warm` → `Hot tail` only as last resort), **never** trimming Section 0 anti-blind-scan guardrails or Section 3 active pitfalls.
+  - Persistent cross-project Host Env (`~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` + live auto-detection for Python, Git proxy/GCM, Java, C++, etc.) gets an **independent `<= 500` token budget** inside Section 1 — completely immune to rolling compression and never stealing tokens from project memory.
+  - Git commit identity follows strict precedence: **Repo Local (`.git/config`) > Profile Default (`env_profile.json`) > Git Global**. Both Host Env entries and Repo-Local Git identity can be managed via CLI or natural language.
 - **Scoped Pitfall Lifecycle**:
   - `global` pitfalls (hard cap: 4, one-in-one-out, pinned items protected) stay active across rounds.
   - `file` pitfalls activate deterministically only when matching `changed_files ∪ focus_files` (0 token while sleeping), refresh `last_active_round` on wakeup, and auto-archive to `.handoff/archive/pitfalls_archive.md` after 4 inactive rounds unless pinned.
@@ -24,7 +26,8 @@ Lightweight local working-memory & low-token handoff engine for multi-session co
 
 Registered via `mcp_config.json` with dual UI entry points (`aux_pane` side pane + `global` sidebar):
 
-- **Step 1 — Card Gallery Home**: Auto-discovers workspaces from recent history, `~/.gemini/config/projects/*.json`, and plugin folders containing `.handoff/`. Each card displays the real Antigravity conversation title (decoded via `agyhub_summaries_proto.pb`), Round / Git branch badges, a Token budget gauge with an 80% warning tick, and one-click copy.
+- **Step 1 — Card Gallery Home**: Auto-discovers workspaces from recent history, `~/.gemini/config/projects/*.json`, and plugin folders containing `.handoff/`. Each card displays the real Antigravity conversation title (decoded via `agyhub_summaries_proto.pb`), Round / Git branch badges, a Token budget gauge with an 80% warning tick, and one-click copy. Includes a **「本机环境」** modal button in both Gallery and Detail views.
+- **Persistent Host Env Modal (「本机环境」)**: Visual editor for `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` with a live `<= 500` token budget bar, one-click auto-detect, default vs. repo-local Git identity override (`Repo Local > Profile Default > Git Global`), multi-language entry CRUD (`always` or `stack:java` / `stack:cpp` / etc.), and live Section 1 Markdown preview.
 - **Step 2 — Detail Workbench**:
   - **Handoff Editor**: Markdown preview & inline edit (`Ctrl+S` to save), one-click **Re-render from `state.json`**, and **Mount / Copy** for new-session continuation.
   - **Pitfall Manager**: Distinguishes Active vs. Sleeping pitfalls with remaining TTL, plus one-click Pin/Unpin, Add, and Archive.
@@ -59,6 +62,17 @@ scripts\run_python.cmd cli\main.py render --workspace <path> [--max-tokens 4000]
 scripts\run_python.cmd cli\main.py pitfall list --workspace <path>
 scripts\run_python.cmd cli\main.py pitfall pin --workspace <path> --id p_01
 
+# Persistent cross-project Host Env profile (independent <= 500 token budget)
+scripts\run_python.cmd cli\main.py env-profile show --workspace <path>
+scripts\run_python.cmd cli\main.py env-profile init --workspace <path>
+scripts\run_python.cmd cli\main.py env-profile set --category "Java" --value "JDK 21 @ D:\jdk-21" --scope "stack:java" --render
+scripts\run_python.cmd cli\main.py env-profile set-git-identity --name "User" --email "user@example.com" --render
+
+# Repo-local Git commit identity override (takes precedence over profile default)
+scripts\run_python.cmd cli\main.py git-identity show --workspace <path>
+scripts\run_python.cmd cli\main.py git-identity set --workspace <path> --name "Work" --email "dev@corp.com" --render
+scripts\run_python.cmd cli\main.py git-identity reset --workspace <path> --render
+
 # Search local Antigravity conversations by title
 scripts\run_python.cmd cli\main.py search --query <keyword>
 ```
@@ -92,13 +106,14 @@ antigravity-dev-helper/
 │   └── handoff/
 │       └── SKILL.md            # Two-stage dev-handoff Skill protocol
 ├── cli/
-│   ├── main.py                 # CLI entrypoint (prepare/assemble/probe/dehydrate/render/pitfall/search/auto)
+│   ├── main.py                 # CLI entrypoint (prepare/assemble/probe/dehydrate/render/pitfall/env-profile/git-identity/search/auto)
 │   ├── token_utils.py          # Token estimator, atomic I/O, .git/info/exclude guard
-│   ├── env_probe.py            # Git, stack, 2L tree, Python/TS/JS/Go/Rust symbol probe
+│   ├── env_probe.py            # Git, stack (Python/Node/Go/Rust/Java/C++), 2L tree, symbol probe
+│   ├── env_profile.py          # User-level persistent Host Env profile & Git identity precedence engine
 │   ├── chat_dehydrator.py      # Transcript reader, protobuf title decoder & dehydrator
 │   ├── rolling_engine.py       # 3-tier Hot/Warm/Cold rolling state machine
 │   ├── pitfall_manager.py      # Global/file pitfall activation, cap & 4-round TTL
-│   ├── handoff_builder.py      # Section 0~4 renderer & <=4,000 token hard budget gate
+│   ├── handoff_builder.py      # Section 0~4 renderer & dual-budget (4,000 core + 500 host env) gate
 │   └── prompts/
 │       └── rolling_summary.txt # Structured delta.json prompt contract
 ├── ui/

@@ -23,6 +23,7 @@ from pathlib import Path
 from cli import (
     chat_dehydrator,
     env_probe,
+    env_profile,
     handoff_builder,
     main as cli_main,
     pitfall_manager,
@@ -928,6 +929,256 @@ class TestPhase4EdgeCasesAndStress(unittest.TestCase):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.assertEqual(proc.returncode, 7)
+
+
+class TestHostEnvProfileAndDualBudget(unittest.TestCase):
+    def _run_cli(self, argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_dual_budget_isolation_4000_core_plus_500_host_env(self) -> None:
+        """Core handoff stays <= 4,000 while independent Host Env gets <= 500 (total <= 4,500) and never gets trimmed by core overflow."""
+        with tempfile.TemporaryDirectory() as tmp_data:
+            old_env = os.environ.get(env_profile.DATA_DIR_ENV_VAR)
+            os.environ[env_profile.DATA_DIR_ENV_VAR] = tmp_data
+            try:
+                prof = env_profile.default_profile()
+                prof["git_identity_default"] = {"name": "Alice", "email": "alice@example.com"}
+                prof, _, _ = env_profile.upsert_entry(
+                    prof,
+                    category="Python",
+                    value="真实解释器 C:\\Python312\\python.exe（跳过 WindowsApps 空壳）",
+                    entry_id="env_python",
+                    scope="always",
+                    pinned=True,
+                )
+                prof, _, _ = env_profile.upsert_entry(
+                    prof,
+                    category="Git 推送",
+                    value="代理 http://127.0.0.1:7897，后台推送带 -c http.proxy=http://127.0.0.1:7897 与 GCM_INTERACTIVE=never",
+                    entry_id="env_git_push",
+                    scope="always",
+                    pinned=True,
+                )
+                # Add several large extra entries to test 500-token cap enforcement too
+                for i in range(8):
+                    prof, _, _ = env_profile.upsert_entry(
+                        prof,
+                        category=f"Toolchain{i}",
+                        value=(f"Detailed local toolchain specification number {i} with paths and flags. " * 8).strip(),
+                        entry_id=f"env_extra_{i}",
+                        scope="always",
+                        pinned=False,
+                    )
+                env_profile.save_profile(prof)
+
+                resolved = env_profile.resolve_host_env(
+                    Path(tmp_data),
+                    tech_stack={"stacks": ["Python"]},
+                    is_git_repo=True,
+                    runtime={"python": {}, "git": {"identity_local": {}, "identity_effective": {}}},
+                )
+
+                # Oversized core state (> 5,000 tokens alone)
+                huge_state = {
+                    "current_round": 6,
+                    "memory": {
+                        "cold": ("R1-R4 milestone summary text with technical context. " * 40),
+                        "warm": ("R5 warm summary with verified changes and design notes. " * 45),
+                        "hot": ("R6 hot detailed work log and decisions. " * 110) + "\nCRITICAL_HOT_ERR: boom",
+                    },
+                    "plan": {
+                        "completed": [f"Phase {i}: Completed milestone description" for i in range(15)],
+                        "current_task": "Ship dual-budget host env",
+                        "next_steps": [f"Next step {i}: detailed work item description" for i in range(12)],
+                    },
+                    "focus_files": [{"path": f"src/mod_{i}.py", "reason": "Core module"} for i in range(6)],
+                }
+                huge_probe = {
+                    "workspace_root": "/tmp/stress-dual",
+                    "git": {
+                        "is_git_repo": True,
+                        "branch": "main",
+                        "head_commit": "abc1234",
+                        "recent_commits": [f"abc000{i} feat: commit {i} " + ("x" * 60) for i in range(5)],
+                        "status_short": [f" M src/very/long/path/module_{i}.py" for i in range(25)],
+                        "status_total": 40,
+                        "diff_stat": "\n".join(f" src/mod_{i}.py | 120 +++---" for i in range(15)),
+                        "changed_files": [f"src/mod_{i}.py" for i in range(6)],
+                    },
+                    "tech_stack": {"stacks": ["Python"], "commands": {"test": "pytest"}},
+                    "shallow_tree": [f"src/mod_{i}.py" for i in range(50)],
+                    "file_symbols": [],
+                    "host_env": resolved,
+                }
+                active_pitfalls = [
+                    {"id": "p_01", "scope": "global", "pinned": True, "files": [], "rule": "Never trim Section 3 global pitfall."}
+                ]
+
+                built = handoff_builder.build_handoff_markdown(
+                    state=huge_state,
+                    probe_data=huge_probe,
+                    active_pitfalls=active_pitfalls,
+                    max_tokens=4000,
+                    host_env_budget=500,
+                )
+                self.assertTrue(built["within_budget"])
+                self.assertLessEqual(built["core_tokens_est"], 4000)
+                self.assertLessEqual(built["host_env_tokens_est"], 500)
+                self.assertGreater(built["host_env_tokens_est"], 0)
+                self.assertLessEqual(built["total_tokens_est"], 4500)
+                self.assertTrue(built["host_env_trimmed"])
+                # Pinned Host Env & Git Identity & Section 0 & Section 3 must ALL survive core overflow
+                md = built["markdown"]
+                self.assertIn("本机常驻环境", md)
+                self.assertIn("alice@example.com", md)
+                self.assertIn("C:\\Python312\\python.exe", md)
+                self.assertIn("GCM_INTERACTIVE=never", md)
+                self.assertIn("首轮反盲扫纪律", md)
+                self.assertIn("Never trim Section 3 global pitfall.", md)
+            finally:
+                if old_env is None:
+                    os.environ.pop(env_profile.DATA_DIR_ENV_VAR, None)
+                else:
+                    os.environ[env_profile.DATA_DIR_ENV_VAR] = old_env
+
+    def test_multilang_stack_activation_java_cpp_and_always(self) -> None:
+        """`always` entries appear everywhere; `stack:java` and `stack:cpp` activate only in matching repos."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            py_ws = root / "py_app"
+            java_ws = root / "java_app"
+            cpp_ws = root / "cpp_app"
+            for d in (py_ws, java_ws, cpp_ws):
+                d.mkdir(parents=True)
+            (py_ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+            (java_ws / "pom.xml").write_text("<project></project>\n", encoding="utf-8")
+            (cpp_ws / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.20)\n", encoding="utf-8")
+
+            old_env = os.environ.get(env_profile.DATA_DIR_ENV_VAR)
+            os.environ[env_profile.DATA_DIR_ENV_VAR] = str(data_dir)
+            try:
+                rc, _ = self._run_cli([
+                    "env-profile", "set", "--category", "Proxy", "--value", "http://127.0.0.1:7897", "--scope", "always",
+                ])
+                self.assertEqual(rc, 0)
+                rc, _ = self._run_cli([
+                    "env-profile", "set", "--category", "Java", "--value", "JDK 21 @ D:\\jdk-21", "--scope", "stack:java",
+                ])
+                self.assertEqual(rc, 0)
+                rc, _ = self._run_cli([
+                    "env-profile", "set", "--category", "C++", "--value", "MSVC 2022 + CMake 3.30", "--scope", "stack:cpp",
+                ])
+                self.assertEqual(rc, 0)
+
+                py_probe = env_probe.probe_workspace(py_ws)
+                py_md = env_profile.render_host_env_markdown(py_probe["host_env"])["markdown"]
+                self.assertIn("127.0.0.1:7897", py_md)
+                self.assertNotIn("JDK 21", py_md)
+                self.assertNotIn("MSVC 2022", py_md)
+                self.assertEqual(py_probe["host_env"]["sleeping_count"], 2)
+
+                java_probe = env_probe.probe_workspace(java_ws)
+                self.assertIn("Java", java_probe["tech_stack"]["stacks"])
+                java_md = env_profile.render_host_env_markdown(java_probe["host_env"])["markdown"]
+                self.assertIn("JDK 21", java_md)
+                self.assertNotIn("MSVC 2022", java_md)
+
+                cpp_probe = env_probe.probe_workspace(cpp_ws)
+                self.assertIn("C/C++", cpp_probe["tech_stack"]["stacks"])
+                cpp_md = env_profile.render_host_env_markdown(cpp_probe["host_env"])["markdown"]
+                self.assertIn("MSVC 2022", cpp_md)
+                self.assertNotIn("JDK 21", cpp_md)
+            finally:
+                if old_env is None:
+                    os.environ.pop(env_profile.DATA_DIR_ENV_VAR, None)
+                else:
+                    os.environ[env_profile.DATA_DIR_ENV_VAR] = old_env
+
+    def test_git_identity_precedence_repo_local_wins_and_cli_reset(self) -> None:
+        """Repo-local `.git/config` identity takes precedence over profile default; CLI set/reset updates HANDOFF.md."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            ws = root / "repo"
+            ws.mkdir()
+            _git(ws, "init")
+            # Clear local user if inherited/set and commit using inline -c so .git/config has NO local identity yet
+            (ws / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "-c", "user.name=Init", "-c", "user.email=init@local", "commit", "-m", "init")
+
+            old_env = os.environ.get(env_profile.DATA_DIR_ENV_VAR)
+            os.environ[env_profile.DATA_DIR_ENV_VAR] = str(data_dir)
+            try:
+                # 1. Set profile default Git identity
+                rc, out = self._run_cli([
+                    "env-profile", "set-git-identity", "--name", "mrda233", "--email", "2696615958@qq.com",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertTrue(out["ok"])
+
+                # Seed state.json so --render refreshes HANDOFF.md
+                rolling_engine.save_state(ws, rolling_engine.default_state(ws))
+                rc, show1 = self._run_cli(["git-identity", "show", "--workspace", str(ws)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(show1["effective_identity"]["source"], "profile_default")
+                self.assertEqual(show1["effective_identity"]["display"], "mrda233 <2696615958@qq.com>")
+
+                # 2. Override repo-local Git identity via CLI + --render
+                rc, set_out = self._run_cli([
+                    "git-identity", "set", "--workspace", str(ws),
+                    "--name", "Corp Dev", "--email", "dev@corp.com", "--render",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(set_out["effective_identity"]["source"], "repo_local")
+                self.assertEqual(set_out["effective_identity"]["display"], "Corp Dev <dev@corp.com>")
+                handoff_txt = (ws / ".handoff" / "HANDOFF.md").read_text(encoding="utf-8")
+                self.assertIn("Git 身份（项目局部优先）", handoff_txt)
+                self.assertIn("Corp Dev <dev@corp.com>", handoff_txt)
+
+                # 3. Reset repo-local override -> falls right back to profile default
+                rc, rst_out = self._run_cli(["git-identity", "reset", "--workspace", str(ws), "--render"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(rst_out["effective_identity"]["source"], "profile_default")
+                handoff_after = (ws / ".handoff" / "HANDOFF.md").read_text(encoding="utf-8")
+                self.assertIn("Git 身份（本机默认）", handoff_after)
+                self.assertIn("mrda233 <2696615958@qq.com>", handoff_after)
+            finally:
+                if old_env is None:
+                    os.environ.pop(env_profile.DATA_DIR_ENV_VAR, None)
+                else:
+                    os.environ[env_profile.DATA_DIR_ENV_VAR] = old_env
+
+    def test_host_env_secret_redaction_and_corrupt_profile_resilience(self) -> None:
+        """Embedded URL credentials are redacted and malformed env_profile.json degrades safely."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            old_env = os.environ.get(env_profile.DATA_DIR_ENV_VAR)
+            os.environ[env_profile.DATA_DIR_ENV_VAR] = str(data_dir)
+            try:
+                rc, set_out = self._run_cli([
+                    "env-profile", "set",
+                    "--category", "Proxy",
+                    "--value", "Proxy http://alice:topsecret123@127.0.0.1:7897",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertNotIn("topsecret123", set_out["entry"]["value"])
+                self.assertIn("http://***@127.0.0.1:7897", set_out["entry"]["value"])
+
+                # Corrupt env_profile.json -> must not crash
+                env_profile.get_profile_path().write_text("{broken json!!!", encoding="utf-8")
+                loaded = env_profile.load_profile()
+                self.assertEqual(loaded["entries"], [])
+                self.assertTrue(loaded["auto_detect"])
+            finally:
+                if old_env is None:
+                    os.environ.pop(env_profile.DATA_DIR_ENV_VAR, None)
+                else:
+                    os.environ[env_profile.DATA_DIR_ENV_VAR] = old_env
 
 
 if __name__ == "__main__":

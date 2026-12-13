@@ -36,6 +36,7 @@ from cli import (  # noqa: E402
     __version__,
     chat_dehydrator,
     env_probe,
+    env_profile,
     handoff_builder,
     pitfall_manager,
     rolling_engine,
@@ -149,6 +150,7 @@ class DevHandoffServer:
         self.plugin_root = Path(plugin_root).resolve()
         self.data_dir = Path(data_dir).resolve()
         self.prefs_path = self.data_dir / "panel_prefs.json"
+        self.env_profile_path = self.data_dir / env_profile.PROFILE_FILENAME
 
     def _get_html_path(self) -> Path:
         override = os.environ.get("DEV_HANDOFF_APP_HTML", "").strip()
@@ -573,6 +575,12 @@ class DevHandoffServer:
     def _rerender_workspace(self, ws: Path, state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         st = state if state is not None else rolling_engine.load_state(ws)
         probe_data = env_probe.probe_workspace(ws)
+        probe_data["host_env"] = env_profile.resolve_host_env(
+            ws,
+            tech_stack=probe_data.get("tech_stack"),
+            is_git_repo=bool((probe_data.get("git") or {}).get("is_git_repo")),
+            profile_path=self.env_profile_path,
+        )
         focus_paths = [f["path"] for f in (st.get("focus_files") or []) if isinstance(f, dict) and f.get("path")]
         targets = focus_paths + list(probe_data.get("changed_files") or [])
         active_pitfalls, sleeping_cnt = pitfall_manager.select_active_pitfalls(st.get("pitfalls") or [], targets)
@@ -582,9 +590,69 @@ class DevHandoffServer:
             active_pitfalls=active_pitfalls,
             sleeping_pitfalls_count=sleeping_cnt,
             workspace_root=ws,
+            host_env=probe_data["host_env"],
         )
         handoff_builder.write_handoff_file(ws, built["markdown"])
         return built
+
+    def _build_host_env_payload(self, ws: Optional[Path] = None) -> Dict[str, Any]:
+        prof = env_profile.load_profile(self.env_profile_path)
+        has_ws = ws is not None and ws.is_dir()
+        tech_stack: Dict[str, Any] = {}
+        is_git_repo = False
+        if has_ws and ws is not None:
+            try:
+                probe_data = env_probe.probe_workspace(ws)
+                tech_stack = probe_data.get("tech_stack") or {}
+                is_git_repo = bool((probe_data.get("git") or {}).get("is_git_repo"))
+            except Exception:
+                pass
+        target_ws = ws if (has_ws and ws is not None) else self.plugin_root
+        resolved = env_profile.resolve_host_env(
+            target_ws,
+            tech_stack=tech_stack,
+            is_git_repo=is_git_repo if has_ws else False,
+            profile=prof,
+            profile_path=self.env_profile_path,
+        )
+        rendered = env_profile.render_host_env_markdown(
+            resolved,
+            max_tokens=handoff_builder.DEFAULT_HOST_ENV_BUDGET,
+        )
+        active_ids = {str(it.get("id") or "") for it in (resolved.get("active_items") or [])}
+        enriched_entries: List[Dict[str, Any]] = []
+        for e in prof.get("entries") or []:
+            item = dict(e)
+            item["is_active"] = bool(e.get("enabled", True)) and (str(e.get("id") or "") in active_ids)
+            enriched_entries.append(item)
+
+        rt_git = (resolved.get("runtime") or {}).get("git") or {}
+        return {
+            "profile_path": str(self.env_profile_path),
+            "profile_exists": self.env_profile_path.is_file(),
+            "auto_detect": bool(prof.get("auto_detect", True)),
+            "git_identity_default": prof.get("git_identity_default") or {"name": "", "email": ""},
+            "entries": enriched_entries,
+            "workspace_root": str(ws) if (has_ws and ws is not None) else "",
+            "workspace_name": (ws.name or str(ws)) if (has_ws and ws is not None) else "",
+            "has_workspace": has_ws,
+            "is_git_repo": is_git_repo,
+            "detected_stacks": list(tech_stack.get("stacks") or []),
+            "git_identity": {
+                "effective": resolved.get("git_identity") or {"source": "unset", "name": "", "email": "", "display": ""},
+                "repo_local": rt_git.get("identity_local") or {"name": "", "email": ""},
+                "profile_default": prof.get("git_identity_default") or {"name": "", "email": ""},
+                "git_global": rt_git.get("identity_effective") or {"name": "", "email": ""},
+            },
+            "preview": {
+                "active_count": len(resolved.get("active_items") or []),
+                "sleeping_count": int(resolved.get("sleeping_count", 0)),
+                "tokens_est": int(rendered["tokens_est"]),
+                "budget": handoff_builder.DEFAULT_HOST_ENV_BUDGET,
+                "trimmed": bool(rendered["trimmed"]),
+                "markdown": rendered["markdown"],
+            },
+        }
 
     # ---- MCP Tool Handlers ----
 
@@ -868,6 +936,195 @@ class DevHandoffServer:
                 "structuredContent": {"opened": False, "path": str(target_dir)},
             }
 
+    def tool_get_host_env(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        req_ws = args.get("workspace")
+        ws = self._resolve_workspace(req_ws) if req_ws else None
+        payload = self._build_host_env_payload(ws)
+        return {
+            "content": [{"type": "text", "text": f"host_env: {len(payload['entries'])} entries, ~{payload['preview']['tokens_est']}/{payload['preview']['budget']} tokens"}],
+            "structuredContent": payload,
+        }
+
+    def tool_mutate_host_env(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        req_ws = args.get("workspace")
+        ws = self._resolve_workspace(req_ws) if req_ws else None
+        action = str(args.get("action") or "").strip().lower()
+        auto_render = bool(args.get("auto_render", True))
+        prof = env_profile.load_profile(self.env_profile_path)
+        notice = ""
+
+        if action == "upsert":
+            category = str(args.get("category") or "").strip()
+            value = str(args.get("value") or "").strip()
+            if not category or not value:
+                return {"isError": True, "content": [{"type": "text", "text": "环境分类与描述内容均不能为空。"}]}
+            entry_id = str(args.get("id") or "").strip() or None
+            scope = str(args.get("scope") or "always").strip() or "always"
+            pinned = args.get("pinned") if isinstance(args.get("pinned"), bool) else None
+            enabled = args.get("enabled") if isinstance(args.get("enabled"), bool) else None
+            try:
+                prof, entry, op = env_profile.upsert_entry(
+                    prof,
+                    category=category,
+                    value=value,
+                    entry_id=entry_id,
+                    scope=scope,
+                    pinned=pinned,
+                    enabled=enabled,
+                )
+            except ValueError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"已{'更新' if op == 'updated' else '新增'}本机环境条目「{entry['category']}」"
+
+        elif action == "remove":
+            eid = str(args.get("id") or "").strip()
+            prof, removed = env_profile.remove_entry(prof, eid)
+            if not removed:
+                return {"isError": True, "content": [{"type": "text", "text": f"未找到本机环境条目：{eid}"}]}
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"已删除本机环境条目「{removed['category']}」"
+
+        elif action == "toggle_enabled":
+            eid = str(args.get("id") or "").strip()
+            cur = next((e for e in (prof.get("entries") or []) if e.get("id") == eid), None)
+            if cur is None:
+                return {"isError": True, "content": [{"type": "text", "text": f"未找到本机环境条目：{eid}"}]}
+            new_val = not bool(cur.get("enabled", True))
+            prof, target = env_profile.set_entry_flag(prof, eid, enabled=new_val)
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"「{target['category']}」已{'启用' if new_val else '停用'}"
+
+        elif action == "toggle_pin":
+            eid = str(args.get("id") or "").strip()
+            cur = next((e for e in (prof.get("entries") or []) if e.get("id") == eid), None)
+            if cur is None:
+                return {"isError": True, "content": [{"type": "text", "text": f"未找到本机环境条目：{eid}"}]}
+            new_val = not bool(cur.get("pinned", False))
+            prof, target = env_profile.set_entry_flag(prof, eid, pinned=new_val)
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"「{target['category']}」已{'置顶 Pin' if new_val else '取消 Pin'}"
+
+        elif action == "set_git_default":
+            name = str(args.get("name") or "").strip()
+            email = str(args.get("email") or "").strip()
+            prof["git_identity_default"] = {"name": name, "email": email}
+            env_profile.save_profile(prof, self.env_profile_path)
+            if name or email:
+                notice = f"已保存本机默认 Git 身份：{name} <{email}>".strip()
+            else:
+                notice = "已清空本机默认 Git 身份（将回退至 Git 全局配置）"
+
+        elif action == "toggle_auto_detect":
+            val = args.get("auto_detect")
+            prof["auto_detect"] = bool(val) if isinstance(val, bool) else (not bool(prof.get("auto_detect", True)))
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"自动运行时探测已{'开启' if prof['auto_detect'] else '关闭'}"
+
+        elif action == "detect_init":
+            target_ws = ws if (ws is not None and ws.is_dir()) else self.plugin_root
+            is_git = (target_ws / ".git").exists()
+            rt = env_profile.probe_host_runtime(target_ws, is_git_repo=is_git)
+            force = bool(args.get("force", False))
+            existing_ids = {e["id"] for e in (prof.get("entries") or [])}
+            added: List[str] = []
+
+            eff_git = (rt.get("git") or {}).get("identity_effective") or {}
+            cur_gid = prof.get("git_identity_default") or {}
+            if (not cur_gid.get("name") and eff_git.get("name")) or force:
+                prof["git_identity_default"] = {
+                    "name": eff_git.get("name") or cur_gid.get("name") or "",
+                    "email": eff_git.get("email") or cur_gid.get("email") or "",
+                }
+
+            py_rt = rt.get("python") or {}
+            if py_rt.get("executable") and ("env_python" not in existing_ids or force):
+                stub_note = "系统默认 python 指向 WindowsApps 空壳，" if py_rt.get("is_windowsapps_stub") else ""
+                prof, _, _ = env_profile.upsert_entry(
+                    prof,
+                    category="Python",
+                    value=f"{stub_note}本机真实可用解释器为 {py_rt['executable']}",
+                    entry_id="env_python",
+                    scope="always",
+                    pinned=True,
+                )
+                added.append("Python")
+
+            git_rt = rt.get("git") or {}
+            if (git_rt.get("proxy") or "manager" in (git_rt.get("credential_helper") or "").lower()) and (
+                "env_git_push" not in existing_ids or force
+            ):
+                parts: List[str] = []
+                if git_rt.get("proxy"):
+                    parts.append(f"代理 {git_rt['proxy']}（后台推送带 -c http.proxy={git_rt['proxy']}）")
+                if "manager" in (git_rt.get("credential_helper") or "").lower():
+                    parts.append("凭证助手 GCM（后台推送带 GCM_INTERACTIVE=never 避免卡死）")
+                prof, _, _ = env_profile.upsert_entry(
+                    prof,
+                    category="Git 推送",
+                    value="；".join(parts),
+                    entry_id="env_git_push",
+                    scope="always",
+                    pinned=True,
+                )
+                added.append("Git 推送")
+
+            env_profile.save_profile(prof, self.env_profile_path)
+            notice = f"自动探测完成，新增/写入 {len(added)} 项（{', '.join(added)}）" if added else "自动探测完成，现有条目已覆盖全部探测项"
+
+        else:
+            return {"isError": True, "content": [{"type": "text", "text": f"不支持的本机环境操作：{action}"}]}
+
+        dash = None
+        if auto_render and ws is not None and (rolling_engine.handoff_dir(ws) / "HANDOFF.md").is_file():
+            self._rerender_workspace(ws)
+            dash = self._build_dashboard(ws)
+
+        payload = self._build_host_env_payload(ws)
+        payload["notice"] = notice
+        if dash is not None:
+            payload["dashboard"] = dash
+        return {
+            "content": [{"type": "text", "text": notice}],
+            "structuredContent": payload,
+        }
+
+    def tool_mutate_repo_git_identity(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        ws = self._resolve_workspace(args.get("workspace"))
+        if ws is None:
+            return {"isError": True, "content": [{"type": "text", "text": "请先打开一个有效的 Git 工作区。"}]}
+
+        action = str(args.get("action") or "").strip().lower()
+        auto_render = bool(args.get("auto_render", True))
+        if action == "set":
+            name = str(args.get("name") or "").strip() or None
+            email = str(args.get("email") or "").strip() or None
+            res = env_profile.set_repo_git_identity(ws, name=name, email=email)
+            if not res.get("ok"):
+                return {"isError": True, "content": [{"type": "text", "text": str(res.get("error") or "设置项目 Git 身份失败")}]}
+            notice = f"已设置当前仓库局部 Git 身份：{res['effective_identity'].get('display') or ''}"
+        elif action == "reset":
+            res = env_profile.reset_repo_git_identity(ws)
+            if not res.get("ok"):
+                return {"isError": True, "content": [{"type": "text", "text": str(res.get("error") or "重置项目 Git 身份失败")}]}
+            notice = "已清除当前仓库局部 Git 身份，恢复为本机默认"
+        else:
+            return {"isError": True, "content": [{"type": "text", "text": f"不支持的 Git 身份操作：{action}"}]}
+
+        dash = None
+        if auto_render and (rolling_engine.handoff_dir(ws) / "HANDOFF.md").is_file():
+            self._rerender_workspace(ws)
+            dash = self._build_dashboard(ws)
+
+        payload = self._build_host_env_payload(ws)
+        payload["notice"] = notice
+        if dash is not None:
+            payload["dashboard"] = dash
+        return {
+            "content": [{"type": "text", "text": notice}],
+            "structuredContent": payload,
+        }
+
     # ---- JSON-RPC 2.0 Dispatcher ----
 
     def list_tools_payload(self) -> List[Dict[str, Any]]:
@@ -1016,6 +1273,61 @@ class DevHandoffServer:
                 },
                 "_meta": app_only,
             },
+            {
+                "name": "get_host_env",
+                "title": "Get Persistent Host Env Profile",
+                "description": "Internal app tool: fetch user-level env_profile.json, repo/default Git identity precedence, and <=500 token live preview.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"workspace": {"type": "string"}},
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "mutate_host_env",
+                "title": "Mutate Persistent Host Env Profile",
+                "description": "Internal app tool: upsert/remove/toggle/detect entries or default Git identity in env_profile.json and optionally re-render HANDOFF.md.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["upsert", "remove", "toggle_enabled", "toggle_pin", "set_git_default", "detect_init", "toggle_auto_detect"],
+                        },
+                        "id": {"type": "string"},
+                        "category": {"type": "string"},
+                        "value": {"type": "string"},
+                        "scope": {"type": "string"},
+                        "pinned": {"type": "boolean"},
+                        "enabled": {"type": "boolean"},
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "auto_detect": {"type": "boolean"},
+                        "force": {"type": "boolean"},
+                        "auto_render": {"type": "boolean"},
+                    },
+                    "required": ["action"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "mutate_repo_git_identity",
+                "title": "Mutate Repo-Local Git Identity",
+                "description": "Internal app tool: set or reset repo-local .git/config user.name/email override (takes priority over profile default).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "workspace": {"type": "string"},
+                        "action": {"type": "string", "enum": ["set", "reset"]},
+                        "name": {"type": "string"},
+                        "email": {"type": "string"},
+                        "auto_render": {"type": "boolean"},
+                    },
+                    "required": ["action", "workspace"],
+                },
+                "_meta": app_only,
+            },
         ]
 
     def process_message(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1100,6 +1412,9 @@ class DevHandoffServer:
                 "read_archive": self.tool_read_archive,
                 "reset_handoff": self.tool_reset_handoff,
                 "open_handoff_folder": self.tool_open_handoff_folder,
+                "get_host_env": self.tool_get_host_env,
+                "mutate_host_env": self.tool_mutate_host_env,
+                "mutate_repo_git_identity": self.tool_mutate_repo_git_identity,
             }
             handler = dispatch.get(name)
             if not handler:

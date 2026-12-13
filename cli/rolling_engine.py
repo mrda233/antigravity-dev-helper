@@ -248,6 +248,11 @@ def write_pending_brief(
         lines.append("- Diff Stat:\n```text\n" + git["diff_stat"] + "\n```")
     if probe_data.get("changed_files"):
         lines.append(f"- Changed Files: {', '.join(probe_data['changed_files'][:20])}")
+    host_env = probe_data.get("host_env")
+    if isinstance(host_env, dict) and host_env.get("active_items"):
+        lines.append("- Persistent Host Env (auto-injected into Section 1 with independent <=500 tok budget; DO NOT duplicate in round_hot or pitfall_ops):")
+        for item in (host_env.get("active_items") or [])[:12]:
+            lines.append(f"  - {item.get('category', 'Env')}: {item.get('value', '')}")
     lines.append("")
 
     # Dehydrated conversation

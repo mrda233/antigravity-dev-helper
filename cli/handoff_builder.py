@@ -24,7 +24,7 @@ import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import env_probe, pitfall_manager
+from . import env_probe, env_profile, pitfall_manager
 from .token_utils import (
     atomic_write_text,
     ensure_git_exclude,
@@ -34,6 +34,8 @@ from .token_utils import (
 )
 
 DEFAULT_MAX_TOKENS = 4000
+DEFAULT_HOST_ENV_BUDGET = env_profile.DEFAULT_HOST_ENV_BUDGET
+DEFAULT_TOTAL_MAX_TOKENS = DEFAULT_MAX_TOKENS + DEFAULT_HOST_ENV_BUDGET
 BUDGET_ENV = 600
 BUDGET_COLD = 450
 BUDGET_WARM = 500
@@ -268,17 +270,29 @@ def build_handoff_markdown(
     sleeping_pitfalls_count: int = 0,
     workspace_root: Optional[Path] = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
+    host_env_budget: int = DEFAULT_HOST_ENV_BUDGET,
     include_guardrails: bool = True,
+    host_env: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Assemble `HANDOFF.md` strictly within `max_tokens` (default 4,000) following the
-    deterministic trim priority order.
+    Assemble `HANDOFF.md` with strict dual-budget isolation:
+      - Core handoff (Section 0~4 without Host Env): strictly <= `max_tokens` (default 4,000)
+      - Persistent Host Env sub-block (in Section 1): independent <= `host_env_budget` (default 500),
+        NEVER trimmed by core overflow and NEVER stealing budget from core sections.
+      - Combined total: strictly <= `max_tokens + host_env_budget` (default 4,500; <= `max_tokens`
+        when no Host Env entries are active).
     """
     cur_round = _safe_int(state.get("current_round"), 0)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     header = f"# DevHandoff — Round {cur_round} ({ts})"
 
-    # Trim parameters progressively tightened only if total > max_tokens
+    resolved_host_env = host_env if host_env is not None else (probe_data.get("host_env") if isinstance(probe_data, dict) else None)
+    host_env_rendered = env_profile.render_host_env_markdown(resolved_host_env, max_tokens=max(0, int(host_env_budget)))
+    host_env_md = host_env_rendered["markdown"]
+    host_env_toks = host_env_rendered["tokens_est"]
+    host_env_trimmed = bool(host_env_rendered["trimmed"])
+
+    # Trim parameters progressively tightened only if core total > max_tokens
     trim_stages = [
         {"tree": 36, "syms": 8, "cold": BUDGET_COLD, "warm": BUDGET_WARM, "c_git": False, "c_plan": False, "label": "none"},
         {"tree": 14, "syms": 8, "cold": BUDGET_COLD, "warm": BUDGET_WARM, "c_git": False, "c_plan": False, "label": "tree_reduced"},
@@ -293,7 +307,10 @@ def build_handoff_markdown(
     sec0 = SECTION_0_GUARDRAILS if include_guardrails else ""
     sec3 = _render_section_3(active_pitfalls, sleeping_count=sleeping_pitfalls_count)
 
-    chosen_md = ""
+    chosen_sec1 = ""
+    chosen_sec2 = ""
+    chosen_sec4 = ""
+    chosen_core_md = ""
     chosen_breakdown: Dict[str, int] = {}
     trim_applied = "none"
 
@@ -308,29 +325,34 @@ def build_handoff_markdown(
             compact_plan=stage["c_plan"],
         )
 
-        parts = [header]
+        core_parts = [header]
         if sec0:
-            parts.append(sec0)
-        parts.extend([sec1, sec2, sec3, sec4])
-        candidate = "\n\n".join(parts).strip() + "\n"
+            core_parts.append(sec0)
+        core_parts.extend([sec1, sec2, sec3, sec4])
+        core_candidate = "\n\n".join(core_parts).strip() + "\n"
 
-        total_toks = estimate_tokens(candidate)
-        chosen_md = candidate
+        core_toks = estimate_tokens(core_candidate)
+        chosen_sec1 = sec1
+        chosen_sec2 = sec2
+        chosen_sec4 = sec4
+        chosen_core_md = core_candidate
         chosen_breakdown = {
             "section_0_guardrails": estimate_tokens(sec0),
             "section_1_env_git": estimate_tokens(sec1),
+            "host_env": host_env_toks,
             "section_2_memory": estimate_tokens(sec2),
             "section_3_pitfalls": estimate_tokens(sec3),
             "section_4_plan_focus": estimate_tokens(sec4),
-            "total_tokens_est": total_toks,
+            "core_tokens_est": core_toks,
+            "total_tokens_est": core_toks,
         }
         trim_applied = stage["label"]
-        if total_toks <= max_tokens:
+        if core_toks <= max_tokens:
             break
 
-    # Final hard-cap safety net: progressively shrink Cold -> Warm -> Hot tail while
-    # NEVER trimming Section 0 guardrails or Section 3 active pitfalls.
-    if chosen_breakdown["total_tokens_est"] > max_tokens:
+    # Final hard-cap safety net on core sections (<= max_tokens):
+    # progressively shrink Cold -> Warm -> Hot tail while NEVER trimming Section 0, Host Env, or Section 3.
+    if chosen_breakdown["core_tokens_est"] > max_tokens:
         sec1 = _render_section_1(probe_data, tree_line_limit=0, compact_git=True)
         sec4 = _render_section_4(
             state,
@@ -351,32 +373,72 @@ def build_handoff_markdown(
         cold_b = min(100, rem) if rem >= 40 else 0
 
         sec2 = _render_section_2(state, cold_budget=cold_b, warm_budget=warm_b, hot_budget=hot_b)
-        parts = [header] + ([sec0] if sec0 else []) + [sec1, sec2, sec3, sec4]
-        chosen_md = "\n\n".join(parts).strip() + "\n"
+        core_parts = [header] + ([sec0] if sec0 else []) + [sec1, sec2, sec3, sec4]
+        chosen_core_md = "\n\n".join(core_parts).strip() + "\n"
 
         # One extra tightening pass on Hot tail if section headers pushed slightly over max_tokens
-        if estimate_tokens(chosen_md) > max_tokens:
-            over = estimate_tokens(chosen_md) - max_tokens + 16
+        if estimate_tokens(chosen_core_md) > max_tokens:
+            over = estimate_tokens(chosen_core_md) - max_tokens + 16
             sec2 = _render_section_2(
                 state,
                 cold_budget=0,
                 warm_budget=0,
                 hot_budget=max(80, hot_b - over),
             )
-            parts = [header] + ([sec0] if sec0 else []) + [sec1, sec2, sec3, sec4]
-            chosen_md = "\n\n".join(parts).strip() + "\n"
+            core_parts = [header] + ([sec0] if sec0 else []) + [sec1, sec2, sec3, sec4]
+            chosen_core_md = "\n\n".join(core_parts).strip() + "\n"
 
+        chosen_sec1 = sec1
+        chosen_sec2 = sec2
+        chosen_sec4 = sec4
+        core_toks = estimate_tokens(chosen_core_md)
         chosen_breakdown["section_1_env_git"] = estimate_tokens(sec1)
         chosen_breakdown["section_2_memory"] = estimate_tokens(sec2)
         chosen_breakdown["section_4_plan_focus"] = estimate_tokens(sec4)
-        chosen_breakdown["total_tokens_est"] = estimate_tokens(chosen_md)
+        chosen_breakdown["core_tokens_est"] = core_toks
         trim_applied = "hard_cap_enforced"
+
+    # Combine core sections + independent Host Env block (inside Section 1)
+    effective_total_cap = max_tokens + (max(0, int(host_env_budget)) if host_env_md else 0)
+    if host_env_md:
+        sec1_combined = f"{chosen_sec1}\n\n{host_env_md}"
+        final_parts = [header] + ([sec0] if sec0 else []) + [sec1_combined, chosen_sec2, sec3, chosen_sec4]
+        chosen_md = "\n\n".join(final_parts).strip() + "\n"
+        # Guard against rare 1~4 token join-boundary rounding overflow beyond effective_total_cap
+        if estimate_tokens(chosen_md) > effective_total_cap:
+            over_total = estimate_tokens(chosen_md) - effective_total_cap + 4
+            tight_host_budget = max(24, host_env_toks - over_total)
+            host_env_rendered = env_profile.render_host_env_markdown(resolved_host_env, max_tokens=tight_host_budget)
+            host_env_md = host_env_rendered["markdown"]
+            host_env_toks = host_env_rendered["tokens_est"]
+            host_env_trimmed = True
+            sec1_combined = f"{chosen_sec1}\n\n{host_env_md}" if host_env_md else chosen_sec1
+            final_parts = [header] + ([sec0] if sec0 else []) + [sec1_combined, chosen_sec2, sec3, chosen_sec4]
+            chosen_md = "\n\n".join(final_parts).strip() + "\n"
+    else:
+        chosen_md = chosen_core_md
+
+    core_toks_final = chosen_breakdown["core_tokens_est"]
+    total_toks_final = estimate_tokens(chosen_md)
+    chosen_breakdown["host_env"] = host_env_toks
+    chosen_breakdown["total_tokens_est"] = total_toks_final
+
+    within_budget = (
+        core_toks_final <= max_tokens
+        and host_env_toks <= max(0, int(host_env_budget))
+        and total_toks_final <= effective_total_cap
+    )
 
     return {
         "markdown": chosen_md,
         "token_breakdown": chosen_breakdown,
-        "total_tokens_est": chosen_breakdown["total_tokens_est"],
-        "within_budget": chosen_breakdown["total_tokens_est"] <= max_tokens,
+        "core_tokens_est": core_toks_final,
+        "host_env_tokens_est": host_env_toks,
+        "host_env_budget": max(0, int(host_env_budget)),
+        "host_env_trimmed": host_env_trimmed,
+        "total_tokens_est": total_toks_final,
+        "total_max_tokens": max_tokens + max(0, int(host_env_budget)),
+        "within_budget": within_budget,
         "max_tokens": max_tokens,
         "trim_applied": trim_applied,
         "active_pitfalls_count": len(active_pitfalls),

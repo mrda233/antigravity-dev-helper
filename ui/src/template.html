@@ -910,22 +910,22 @@
     color: var(--color-text-tertiary, #7f8799);
   }
 
-  /* Copy fallback modal */
+  /* Copy fallback & Host Env modals */
   .modal-backdrop {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.55);
+    background: rgba(0, 0, 0, 0.58);
     z-index: 40;
     align-items: center;
     justify-content: center;
-    padding: 14px;
+    padding: calc(14px + var(--host-top-inset, 0px)) 14px 14px;
   }
   .modal-backdrop.open { display: flex; }
   .modal-card {
     width: 100%;
     max-width: 520px;
-    max-height: 80vh;
+    max-height: calc(100vh - 28px - var(--host-top-inset, 0px));
     background: var(--color-background-secondary, #181b23);
     border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
     border-radius: 10px;
@@ -933,6 +933,157 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+  .modal-card.modal-lg {
+    max-width: 640px;
+    padding: 0;
+    overflow: hidden;
+  }
+  .env-modal-head {
+    flex-shrink: 0;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .env-modal-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .env-modal-title {
+    font-size: 13.5px;
+    font-weight: 700;
+  }
+  .env-modal-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .env-section {
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+    border-radius: var(--radius);
+    background: var(--color-background-primary, #12141a);
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .env-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .env-sec-title {
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .env-sub-hint {
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+  }
+  .env-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 6px;
+  }
+  .env-inline-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .env-divider {
+    border-top: 1px dashed var(--color-border-primary, rgba(128, 128, 128, 0.22));
+    padding-top: 7px;
+    margin-top: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .env-form {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 9px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    background: var(--color-background-secondary, #181b23);
+  }
+  .env-form.open { display: flex; }
+  .env-form textarea {
+    width: 100%;
+    min-height: 62px;
+    resize: vertical;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-primary, #eceef4);
+    font-size: 12px;
+    outline: none;
+  }
+  .env-form textarea:focus { border-color: var(--accent); }
+  .env-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .env-card {
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.24));
+    border-radius: 8px;
+    background: var(--color-background-secondary, #181b23);
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .env-card.inactive {
+    opacity: 0.65;
+    border-style: dashed;
+  }
+  .env-preview-details {
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
+    border-radius: var(--radius);
+    background: var(--color-background-primary, #12141a);
+    padding: 7px 10px;
+  }
+  .env-preview-details summary {
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--color-text-secondary, #8f98ad);
+    user-select: none;
+  }
+  .env-preview-pre {
+    margin: 7px 0 4px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    background: var(--color-background-secondary, #181b23);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+    max-height: 170px;
+    overflow-y: auto;
+  }
+  .env-path-note {
+    font-size: 10.5px;
+    color: var(--color-text-tertiary, #7f8799);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    word-break: break-all;
   }
   .modal-card textarea {
     width: 100%;
@@ -983,6 +1134,7 @@
           <span class="gal-count" id="gal-pack-count">0 个</span>
         </div>
         <span class="spacer"></span>
+        <button id="btn-gal-host-env" class="btn btn-sm" type="button" title="管理跨项目本机常驻环境（Python / Git / Java / C++ 等，独立 500 token 预算）">本机环境</button>
         <button id="btn-gal-add-toggle" class="btn btn-sm" type="button">+ 添加工作区</button>
         <button id="btn-gal-refresh" class="btn btn-sm" type="button">刷新</button>
       </div>
@@ -1027,6 +1179,7 @@
           <div id="detail-conv-title" class="detail-conv-title">Dev Handoff</div>
           <div id="detail-ws-sub" class="detail-ws-sub"></div>
         </div>
+        <button id="btn-detail-host-env" class="btn btn-sm" type="button" title="管理本机常驻环境与当前仓库 Git 身份覆盖">本机环境</button>
         <button id="btn-refresh" class="btn btn-sm" type="button" title="刷新 Git 探针与工作记忆">刷新</button>
         <button id="btn-open-dir" class="btn btn-sm" type="button" title="在文件管理器打开 .handoff 目录">目录</button>
         <button id="btn-back-gallery" class="btn btn-sm" type="button" title="返回主页 (Esc)">返回主页</button>
@@ -1176,6 +1329,118 @@
       </div>
       <div class="footer-note" id="footer-note">只挂载上下文或写入剪贴板，严禁自动发送。</div>
     </footer>
+  </div>
+
+  <!-- Persistent Host Environment Editor Modal -->
+  <div id="env-modal" class="modal-backdrop">
+    <div class="modal-card modal-lg">
+      <div class="env-modal-head">
+        <div class="env-modal-top">
+          <span class="env-modal-title">本机常驻环境</span>
+          <span class="pill" id="env-budget-pill">~0 / 500 tok</span>
+          <span class="spacer"></span>
+          <button id="btn-env-detect" class="btn btn-sm" type="button" title="自动探测本机 Python / Git 代理 / GCM 并补充未覆盖项">自动探测</button>
+          <button id="btn-env-modal-close" class="btn btn-sm" type="button">关闭</button>
+        </div>
+        <div class="budget-track">
+          <div class="budget-fill" id="env-budget-fill"></div>
+        </div>
+        <div class="env-sub-hint">独立 500 token 预算注入 Section 1，永不被核心 4,000 token 压缩裁掉，跨所有仓库复用。</div>
+      </div>
+
+      <div class="env-modal-body">
+        <!-- Git Identity Card -->
+        <div class="env-section">
+          <div class="env-sec-head">
+            <span class="env-sec-title">Git 提交身份</span>
+            <span class="pill" id="env-git-eff-pill">未配置</span>
+          </div>
+          <div class="env-sub-hint">本机默认身份（仓库未单独配置局部身份时生效）：</div>
+          <div class="env-grid-2">
+            <input id="env-git-def-name" class="text-input" type="text" placeholder="默认 user.name（如 mrda233）" />
+            <input id="env-git-def-email" class="text-input" type="text" placeholder="默认 user.email（如 you@example.com）" />
+          </div>
+          <div class="env-inline-row">
+            <button id="btn-env-save-git-def" class="btn btn-sm btn-primary" type="button">保存默认身份</button>
+            <label class="check-label" style="margin-left:auto;">
+              <input id="chk-env-auto-detect" type="checkbox" checked />
+              <span>缺省时启用自动探测</span>
+            </label>
+          </div>
+
+          <div id="env-repo-git-box" class="env-divider" style="display:none;">
+            <div class="env-sec-head">
+              <span class="env-sec-title" style="font-size:11.5px;">当前仓库局部覆盖（优先级最高）</span>
+              <span class="pf-tag" id="env-repo-ws-tag"></span>
+            </div>
+            <div class="env-grid-2">
+              <input id="env-git-loc-name" class="text-input" type="text" placeholder="项目专用 user.name（留空继承默认）" />
+              <input id="env-git-loc-email" class="text-input" type="text" placeholder="项目专用 user.email（留空继承默认）" />
+            </div>
+            <div class="env-inline-row">
+              <button id="btn-env-save-git-loc" class="btn btn-sm btn-primary" type="button">应用到当前仓库</button>
+              <button id="btn-env-reset-git-loc" class="btn btn-sm" type="button">恢复为本机默认</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Environment Entries Card -->
+        <div class="env-section">
+          <div class="env-sec-head">
+            <span class="env-sec-title">常驻环境条目 <span class="gal-count" id="env-entry-count">0 条</span></span>
+            <button id="btn-env-toggle-form" class="btn btn-sm btn-primary" type="button">+ 新增条目</button>
+          </div>
+
+          <form id="env-entry-form" class="env-form">
+            <input id="env-edit-id" type="hidden" value="" />
+            <div class="env-grid-2">
+              <input id="env-cat-input" class="text-input" type="text" list="env-cat-presets" placeholder="分类（如 Python / Git 推送 / Java / C++）" />
+              <datalist id="env-cat-presets">
+                <option value="Python"></option>
+                <option value="Git 推送"></option>
+                <option value="Java"></option>
+                <option value="C++"></option>
+                <option value="Node"></option>
+                <option value="Rust"></option>
+                <option value="Go"></option>
+                <option value="Docker"></option>
+                <option value="代理"></option>
+              </datalist>
+              <select id="env-scope-select" class="text-input">
+                <option value="always">全部项目常驻 (always)</option>
+                <option value="stack:python">仅 Python 项目 (stack:python)</option>
+                <option value="stack:java">仅 Java 项目 (stack:java)</option>
+                <option value="stack:cpp">仅 C/C++ 项目 (stack:cpp)</option>
+                <option value="stack:node">仅 Node/TS 项目 (stack:node)</option>
+                <option value="stack:rust">仅 Rust 项目 (stack:rust)</option>
+                <option value="stack:go">仅 Go 项目 (stack:go)</option>
+                <option value="custom">自定义技术栈...</option>
+              </select>
+            </div>
+            <input id="env-scope-custom" class="text-input" type="text" style="display:none;" placeholder="输入技术栈标签，如 stack:java,kotlin 或 docker" />
+            <textarea id="env-val-input" placeholder="填写具体可用环境信息（路径、版本、代理参数等；URL 中的密码会自动脱敏）..."></textarea>
+            <div class="env-inline-row">
+              <label class="check-label">
+                <input id="env-pin-check" type="checkbox" checked />
+                <span>Pin 置顶（500 tok 预算内最优先保留）</span>
+              </label>
+              <span class="spacer"></span>
+              <button id="btn-env-form-cancel" class="btn btn-sm" type="button">取消</button>
+              <button id="btn-env-form-submit" class="btn btn-sm btn-primary" type="submit">保存条目</button>
+            </div>
+          </form>
+
+          <div id="env-entry-list" class="env-list"></div>
+        </div>
+
+        <!-- Live Markdown Preview -->
+        <details class="env-preview-details">
+          <summary id="env-preview-summary">展开实时注入预览（Section 1）</summary>
+          <pre id="env-preview-pre" class="env-preview-pre"></pre>
+          <div id="env-path-note" class="env-path-note"></div>
+        </details>
+      </div>
+    </div>
   </div>
 
   <!-- Manual copy fallback modal -->

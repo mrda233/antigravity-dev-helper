@@ -140,7 +140,8 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertEqual(meta["ui"]["resourceUri"], mcp_server.APP_URI)
         entry_types = {e["type"] for e in meta["com.google.antigravity/ui"]["entrypoints"]}
         self.assertEqual(entry_types, {"aux_pane", "global"})
-        self.assertGreaterEqual(len(app_only), 8)
+        self.assertGreaterEqual(len(app_only), 11)
+        self.assertTrue({"get_host_env", "mutate_host_env", "mutate_repo_git_identity"}.issubset(set(app_only)))
 
     def test_resources_read_returns_bundled_html(self) -> None:
         resp = self._rpc("resources/read", {"uri": mcp_server.APP_URI})
@@ -151,6 +152,8 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertIn("<!DOCTYPE html>", html)
         self.assertNotIn("/*__INLINE_BUNDLE__*/", html)
         self.assertIn("updateModelContext", html)
+        self.assertIn("env-modal", html)
+        self.assertIn("mutate_host_env", html)
         self.assertLess(len(html.encode("utf-8")), 10 * 1024 * 1024)
 
     def test_dashboard_pitfall_mutations_edit_archive_and_reset(self) -> None:
@@ -274,7 +277,7 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         r1, r2, r3 = [json.loads(ln) for ln in lines]
         self.assertEqual(r1["result"]["serverInfo"]["name"], "antigravity-dev-helper")
-        self.assertEqual(len(r2["result"]["tools"]), 11)
+        self.assertEqual(len(r2["result"]["tools"]), 14)
         self.assertEqual(r3["result"]["structuredContent"]["current_round"], 2)
 
     def test_pack_card_discovery_token_gauge_and_conversation_title(self) -> None:
@@ -296,6 +299,102 @@ class TestDevHandoffMCPServer(unittest.TestCase):
             self.assertEqual(card["max_tokens"], 4000)
             self.assertTrue(card["handoff_exists"])
             self.assertTrue(card["accent"].startswith("#"))
+
+    def test_host_env_modal_tools_and_repo_git_identity_override(self) -> None:
+        # 1. Fetch initial isolated host env
+        r0 = self._rpc("tools/call", {"name": "get_host_env", "arguments": {"workspace": str(self.ws)}})
+        sc0 = r0["result"]["structuredContent"]
+        self.assertTrue(sc0["has_workspace"])
+        self.assertTrue(sc0["is_git_repo"])
+        self.assertEqual(Path(sc0["profile_path"]).parent.resolve(), self.data_dir.resolve())
+        self.assertEqual(sc0["git_identity"]["effective"]["source"], "repo_local")
+        self.assertEqual(sc0["git_identity"]["effective"]["display"], "Test User <test@example.com>")
+
+        # 2. Set profile default Git identity + upsert Java (stack:java) and Proxy (always) entries
+        r1 = self._rpc("tools/call", {
+            "name": "mutate_host_env",
+            "arguments": {
+                "workspace": str(self.ws),
+                "action": "set_git_default",
+                "name": "Default Dev",
+                "email": "default@example.com",
+            },
+        })
+        self.assertFalse(r1["result"].get("isError"))
+
+        r2 = self._rpc("tools/call", {
+            "name": "mutate_host_env",
+            "arguments": {
+                "workspace": str(self.ws),
+                "action": "upsert",
+                "category": "Proxy",
+                "value": "http://user:secret@127.0.0.1:7897",
+                "scope": "always",
+                "pinned": True,
+                "auto_render": True,
+            },
+        })
+        sc2 = r2["result"]["structuredContent"]
+        self.assertNotIn("secret", sc2["preview"]["markdown"])
+        self.assertIn("http://***@127.0.0.1:7897", sc2["preview"]["markdown"])
+        self.assertLessEqual(sc2["preview"]["tokens_est"], 500)
+        self.assertIn("http://***@127.0.0.1:7897", sc2["dashboard"]["handoff_markdown"])
+
+        r3 = self._rpc("tools/call", {
+            "name": "mutate_host_env",
+            "arguments": {
+                "workspace": str(self.ws),
+                "action": "upsert",
+                "category": "Java",
+                "value": "JDK 21 @ D:\\jdk-21",
+                "scope": "stack:java",
+                "pinned": False,
+                "auto_render": True,
+            },
+        })
+        sc3 = r3["result"]["structuredContent"]
+        # Sleeping in Python repo
+        self.assertEqual(sc3["preview"]["sleeping_count"], 1)
+        self.assertNotIn("JDK 21", sc3["preview"]["markdown"])
+
+        # 3. Reset repo-local Git identity -> falls back to profile default & re-renders HANDOFF.md
+        r4 = self._rpc("tools/call", {
+            "name": "mutate_repo_git_identity",
+            "arguments": {"workspace": str(self.ws), "action": "reset", "auto_render": True},
+        })
+        sc4 = r4["result"]["structuredContent"]
+        self.assertEqual(sc4["git_identity"]["effective"]["source"], "profile_default")
+        self.assertIn("Default Dev <default@example.com>", sc4["dashboard"]["handoff_markdown"])
+
+        # 4. Set repo-local override -> takes priority again
+        r5 = self._rpc("tools/call", {
+            "name": "mutate_repo_git_identity",
+            "arguments": {
+                "workspace": str(self.ws),
+                "action": "set",
+                "name": "Project Bot",
+                "email": "bot@proj.dev",
+                "auto_render": True,
+            },
+        })
+        sc5 = r5["result"]["structuredContent"]
+        self.assertEqual(sc5["git_identity"]["effective"]["source"], "repo_local")
+        self.assertIn("Git 身份（项目局部优先）", sc5["dashboard"]["handoff_markdown"])
+        self.assertIn("Project Bot <bot@proj.dev>", sc5["dashboard"]["handoff_markdown"])
+
+        # 5. Toggle & remove entry cleanly
+        proxy_id = next(e["id"] for e in sc5["entries"] if e["category"] == "Proxy")
+        r6 = self._rpc("tools/call", {
+            "name": "mutate_host_env",
+            "arguments": {"workspace": str(self.ws), "action": "toggle_enabled", "id": proxy_id},
+        })
+        self.assertFalse(next(e for e in r6["result"]["structuredContent"]["entries"] if e["id"] == proxy_id)["enabled"])
+
+        r7 = self._rpc("tools/call", {
+            "name": "mutate_host_env",
+            "arguments": {"workspace": str(self.ws), "action": "remove", "id": proxy_id},
+        })
+        self.assertTrue(all(e["id"] != proxy_id for e in r7["result"]["structuredContent"]["entries"]))
 
 
 if __name__ == "__main__":

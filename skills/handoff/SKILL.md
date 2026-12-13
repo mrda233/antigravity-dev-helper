@@ -1,11 +1,11 @@
 ---
 name: dev-handoff
-description: "Generate low-token (<= 4,000 tokens) coding-session handoff briefs (.handoff/HANDOFF.md) via a two-stage local CLI pipeline (prepare -> delta.json -> assemble) with deterministic Git/symbol probing, transcript dehydration, 3-tier rolling working memory, and scoped pitfall TTL lifecycle."
+description: "Generate low-token coding-session handoff briefs (.handoff/HANDOFF.md, <= 4,000 core tokens + independent <= 500 host-env tokens = <= 4,500 total) via a two-stage local CLI pipeline (prepare -> delta.json -> assemble) with deterministic Git/symbol probing, persistent cross-project Host Env profile & repo-local Git identity management via natural language, transcript dehydration, 3-tier rolling working memory, and scoped pitfall TTL lifecycle."
 ---
 
 # Antigravity Dev Handoff Skill (`antigravity-dev-helper`)
 
-Generate crisp, bounded (≤ 4,000 tokens) developer handoff briefs so multi-session coding tasks carry forward decisions, unresolved errors, and scoped pitfalls without bloating context or triggering 160k full-repo blind scans in the next session.
+Generate crisp, bounded developer handoff briefs (**≤ 4,000** core tokens + **≤ 500** independent persistent Host Env tokens = **≤ 4,500** total) so multi-session coding tasks carry forward decisions, unresolved errors, scoped pitfalls, and machine-level toolchains (Python/Git/Java/C++/Node/Proxy) without bloating context or triggering 160k full-repo blind scans in the next session.
 
 **Zero third-party dependencies** — pure Python 3 standard library. **Zero `agy` CLI or RPC dependencies.**
 
@@ -16,6 +16,14 @@ Trigger this skill whenever the user asks to:
 - "给下一轮开发打包上下文 / 做开发会话交接"
 - "Summarize this coding session for handoff / generate dev handoff"
 - "整理本轮踩坑和进度，准备开新对话继续写"
+- **Natural-language Host Env management**:
+  - "把本机 Python / Java / C++ / Node / Git 代理记到常驻环境 / 加进本机环境"
+  - "查看 / 更新 / 删除 / 禁用本机常驻环境"
+  - "自动探测并初始化本机环境档案"
+- **Natural-language Git Identity management**:
+  - "这个仓库/项目的 Git 提交身份改成 xxx <xxx@corp.com>"
+  - "把当前项目的 Git 身份恢复成本机默认 / 查看当前生效的 Git 身份"
+  - "把本机默认 Git 提交身份改成 xxx <xxx@example.com>"
 
 ## Core Red Lines
 
@@ -23,6 +31,7 @@ Trigger this skill whenever the user asks to:
 2. **NEVER overwrite or delete sleeping `file` pitfalls or `pinned: true` entries.** Only emit incremental `pitfall_ops` (`add` / `merge` / `retire`) in `delta.json`; the Python CLI handles deterministic merging, path activation, and 4-round TTL archiving.
 3. **NEVER pollute target repo `git status`.** `.handoff/` is automatically written into `<workspace>/.git/info/exclude`.
 4. **NEVER auto-send to a new conversation.** Output the generated `.handoff/HANDOFF.md` link and summary so the user can review and paste it into a new session.
+5. **ALWAYS match the user's conversation language (STRICT).** Every narrative field in `delta.json` — as well as any degraded manual fallback brief — MUST be written in the exact same language as the user's conversation (for Chinese sessions, use Simplified Chinese headings and prose; NEVER drift into English). Keep code identifiers, file paths, CLI/Git commands, and raw error messages verbatim.
 
 ---
 
@@ -106,6 +115,8 @@ Read **only** `<workspace>/.handoff/pending_brief.md`, then write valid UTF-8 JS
    - **Never touch unrelated sleeping items**: Leave unmentioned `file` pitfalls alone — `assemble` keeps them dormant at 0 tokens and auto-archives them after 4 inactive rounds (unless `pinned: true`).
 3. **Plan `completed` Conciseness**: Keep each item in `updated_plan.completed` to a single short phase/milestone title (e.g. `"Phase 0~2: Core CLI engine & two-stage Skill"`). Do **not** repeat technical implementation details already captured in `round_hot`, which naturally decays across rounds.
 4. **Focus Files**: List at most **4–6** high-value workspace-relative paths for the next session's narrow-read entry points.
+5. **Language Fidelity**: Write all prose fields (`round_hot`, `promoted_warm`, `merged_cold`, `updated_plan`, `pitfall_ops`, `focus_files.reason`) in the user's conversation language (Simplified Chinese for Chinese conversations; do not translate into English). Keep code identifiers, file paths, CLI commands, and original error messages verbatim.
+6. **Do NOT Duplicate Persistent Host Env**: Machine-level facts already shown under `Persistent Host Env` in `pending_brief.md` (Python interpreter path, Git proxy/GCM, default/local Git identity, Java/C++ toolchains) are automatically injected into Section 1 under an independent `<= 500` token budget — do **not** repeat them in `round_hot` or `pitfall_ops`.
 
 ---
 
@@ -119,10 +130,78 @@ Run `assemble` to atomically roll `state.json`, archive full prior `Hot` to `.ha
 
 Finally, report concisely to the user:
 - Clickable link to `<workspace>/.handoff/HANDOFF.md` (and archived `round_XX.md` / `pitfalls_archive.md` if generated)
-- Current round (`Round N`) and token breakdown (`total_tokens_est <= 4,000`, `trim_applied`)
+- Current round (`Round N`) and dual-budget breakdown (`core_tokens_est <= 4,000`, `host_env_tokens_est <= 500`, `total_tokens_est <= 4,500`, `trim_applied`)
 - Dehydration compression ratio from `prepare`
 - Pitfall summary: active injected count vs sleeping `file` count vs newly archived count
 - Reminder that they can paste `.handoff/HANDOFF.md` directly into a new coding session (never auto-sent).
+
+---
+
+## Natural-Language Persistent Host Env & Git Identity Management
+
+User-level cross-project environment facts live in `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` (never inside any target repo) and are injected into Section 1 with an **independent `<= 500` token budget** (isolated from the `<= 4,000` core handoff cap, never trimmed by rolling compression).
+
+### 1. Managing Persistent Host Environment via Natural Language (`env-profile`)
+
+When the user states available local toolchains, interpreters, proxies, compilers, or SDKs (e.g. Python, Git push proxy/GCM, Java JDK/Maven, C++ MSVC/CMake/vcpkg, Node/pnpm, Docker):
+
+- **Scope selection**:
+  - Default `--scope always` (injected in every workspace — best for Python, Git proxy/GCM, general terminal quirks, or whenever the user does not restrict to a language).
+  - Use `--scope stack:java`, `--scope stack:cpp`, `--scope stack:node`, `--scope stack:rust`, etc. when the user explicitly scopes an environment to a specific language/toolchain (0 tokens when working in unrelated repos; auto-activated when matching project markers like `pom.xml` / `CMakeLists.txt` are detected).
+- **Commands** (add `--render` when a workspace already has `.handoff/state.json` to refresh `HANDOFF.md` immediately):
+  ```powershell
+  # Inspect current profile + resolved active preview & 500-token usage
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile show --workspace "<workspace_root>"
+
+  # Auto-detect live Python / Git proxy / GCM / default Git identity and initialize profile
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile init --workspace "<workspace_root>"
+
+  # Add or update any host environment entry (upsert by --id or slug of --category)
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile set --category "Java" --value "JDK 21 @ D:\jdk-21；Maven 镜像 https://maven.aliyun.com" --scope "stack:java" --workspace "<workspace_root>" --render
+
+  # Set/update user-level default Git commit identity (used when a repo has no local override)
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile set-git-identity --name "mrda233" --email "2696615958@qq.com" --workspace "<workspace_root>" --render
+
+  # Remove / enable / disable / pin / unpin an entry
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile remove --id env_java --workspace "<workspace_root>" --render
+  & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile disable --id env_java
+  ```
+- **Security**: Never store raw passwords, API keys, or tokens in `env_profile.json` (URL credentials are auto-redacted).
+
+### 2. Managing Repo-Local Git Identity Override via Natural Language (`git-identity`)
+
+Git commit identity follows strict precedence:
+1. **Repo-local `.git/config`** (`git config --local`) — **ALWAYS wins** when set on a workspace.
+2. **User profile default** (`env_profile.json` → `git_identity_default`).
+3. **Git global config** (`~/.gitconfig`).
+
+When the user asks to view, override, or reset the current repository's Git commit identity in natural language:
+```powershell
+# Inspect effective identity & precedence source (repo_local vs profile_default vs git_global)
+& "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" git-identity show --workspace "<workspace_root>"
+
+# Set a project-specific Git identity override (writes git config --local + refreshes HANDOFF.md)
+& "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" git-identity set --workspace "<workspace_root>" --name "Work Name" --email "dev@corp.com" --render
+
+# Reset project override so this repo falls back to env_profile.json default
+& "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" git-identity reset --workspace "<workspace_root>" --render
+```
+
+---
+
+## Degraded Fallback (When Bound Workspace Is Deleted / `run_command` Blocked)
+
+If the conversation's bound workspace has been deleted on disk (or `run_command` is blocked so the CLI cannot run `prepare`/`assemble`):
+
+1. **Do NOT drift into English** or invent an ad-hoc layout. Strictly keep the **user's conversation language** (for Chinese sessions, use Simplified Chinese headings and descriptions; keep paths, Git commands, branch/commit refs, and raw errors verbatim).
+2. **Preserve Persistent Host Env**: Read `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` via `read_file` (if accessible) and include the active persistent environment entries (Python, Git proxy/identity, relevant toolchains) inside Section 1 so the next session never loses host environment setup.
+3. Output a bounded (≤ 4,500 tokens: ≤ 4,000 core + ≤ 500 host env) manual handoff brief matching the standard 5-section structure (for Chinese sessions, use):
+   - `## 0. 首轮反盲扫纪律`
+   - `## 1. 环境与目标工作区说明`（明确标注原绑定工作区已删除、本次为手动降级生成，附上本机常驻环境与新会话需实时核验的 Git/目录项）
+   - `## 2. 滚动工作记忆（Hot）`
+   - `## 3. 当前激活避坑段（高优先级约束）`
+   - `## 4. 当前 Plan、下一步与焦点文件`
+4. Present the brief (or save it if a writable target path is available) so the user can paste it into a new session bound to the real target workspace.
 
 ---
 

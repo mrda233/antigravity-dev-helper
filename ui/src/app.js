@@ -21,6 +21,8 @@ let toastTimer = null;
 let pendingArchiveId = null;
 let pendingReset = false;
 let openedArchive = { filename: "", content: "" };
+let hostEnvState = null;
+let pendingEnvDeleteId = null;
 
 function showToast(msg, duration = 2600) {
   const el = $("toast");
@@ -871,6 +873,300 @@ function openCopyModal(text) {
   }, 30);
 }
 
+// =========================================================================
+// Persistent Host Environment Editor Modal
+// =========================================================================
+
+const PRESET_SCOPES = new Set([
+  "always",
+  "stack:python",
+  "stack:java",
+  "stack:cpp",
+  "stack:node",
+  "stack:rust",
+  "stack:go",
+]);
+
+function getActiveHostEnvWorkspace() {
+  if (activeView === "detail" && dashboard && dashboard.has_workspace && dashboard.workspace_root) {
+    return dashboard.workspace_root;
+  }
+  return "";
+}
+
+function resetEnvEntryForm() {
+  $("env-edit-id").value = "";
+  $("env-cat-input").value = "";
+  $("env-val-input").value = "";
+  $("env-scope-select").value = "always";
+  $("env-scope-custom").value = "";
+  $("env-scope-custom").style.display = "none";
+  $("env-pin-check").checked = true;
+  $("btn-env-form-submit").textContent = "保存条目";
+}
+
+function openEnvEntryFormForEdit(entry) {
+  $("env-edit-id").value = entry.id || "";
+  $("env-cat-input").value = entry.category || "";
+  $("env-val-input").value = entry.value || "";
+  const sc = (entry.scope || "always").toLowerCase();
+  if (PRESET_SCOPES.has(sc)) {
+    $("env-scope-select").value = sc;
+    $("env-scope-custom").value = "";
+    $("env-scope-custom").style.display = "none";
+  } else {
+    $("env-scope-select").value = "custom";
+    $("env-scope-custom").value = sc;
+    $("env-scope-custom").style.display = "block";
+  }
+  $("env-pin-check").checked = !!entry.pinned;
+  $("btn-env-form-submit").textContent = "更新条目";
+  $("env-entry-form").classList.add("open");
+  $("env-val-input").focus();
+}
+
+function renderHostEnvModal(data) {
+  if (!data) return;
+  hostEnvState = data;
+
+  const preview = data.preview || {};
+  const est = Number(preview.tokens_est || 0);
+  const budget = Number(preview.budget || 500);
+  const pct = budget > 0 ? Math.min(100, Math.round((est / budget) * 100)) : 0;
+  const col = tokenColor(est, budget);
+
+  const pill = $("env-budget-pill");
+  pill.textContent = `~${est} / ${budget} tok${preview.trimmed ? " (已裁剪)" : ""}`;
+  pill.style.borderColor = col;
+  pill.style.color = col;
+
+  const fill = $("env-budget-fill");
+  fill.style.width = `${pct}%`;
+  fill.style.background = col;
+
+  // Git identity section
+  const gid = data.git_identity || {};
+  const eff = gid.effective || {};
+  const def = gid.profile_default || data.git_identity_default || {};
+  const loc = gid.repo_local || {};
+  const sourceLabels = {
+    repo_local: "项目局部优先",
+    profile_default: "本机默认",
+    git_global: "Git 全局",
+    unset: "未配置",
+  };
+  const effPill = $("env-git-eff-pill");
+  const srcLabel = sourceLabels[eff.source] || "未配置";
+  effPill.textContent = eff.display ? `${srcLabel}：${eff.display}` : "未配置";
+  effPill.style.color = eff.source === "repo_local" ? "var(--ok)" : "";
+  effPill.style.borderColor = eff.source === "repo_local" ? "var(--ok)" : "";
+
+  $("env-git-def-name").value = def.name || "";
+  $("env-git-def-email").value = def.email || "";
+  $("chk-env-auto-detect").checked = data.auto_detect !== false;
+
+  const repoBox = $("env-repo-git-box");
+  if (data.has_workspace && data.is_git_repo) {
+    repoBox.style.display = "flex";
+    $("env-repo-ws-tag").textContent = data.workspace_name || data.workspace_root;
+    $("env-git-loc-name").value = loc.name || "";
+    $("env-git-loc-email").value = loc.email || "";
+    $("btn-env-reset-git-loc").disabled = !(loc.name || loc.email);
+  } else {
+    repoBox.style.display = "none";
+  }
+
+  // Entries list
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  const enabledCnt = entries.filter((e) => e.enabled !== false).length;
+  const sleepingCnt = Number(preview.sleeping_count || 0);
+  $("env-entry-count").textContent = `${entries.length} 条${sleepingCnt ? `（${sleepingCnt} 条按栈休眠）` : ""}`;
+
+  const listEl = $("env-entry-list");
+  listEl.innerHTML = "";
+
+  if (!entries.length) {
+    listEl.innerHTML = `
+      <div class="empty-state" style="padding:14px 10px;">
+        <strong>尚未添加本机常驻环境</strong>
+        <div>点击上方「自动探测」一键识别 Python/Git，或点击「+ 新增条目」录入 Java / C++ / 代理等环境。</div>
+      </div>
+    `;
+  } else {
+    for (const e of entries) {
+      const enabled = e.enabled !== false;
+      const isActive = enabled && e.is_active !== false;
+      const card = document.createElement("div");
+      card.className = `env-card${isActive ? "" : " inactive"}`;
+
+      const scope = e.scope || "always";
+      const scopeTag = scope === "always"
+        ? `<span class="pf-tag pf-tag-global">always</span>`
+        : `<span class="pf-tag">${escapeHtml(scope)}</span>`;
+      const pinTag = e.pinned ? `<span class="pf-tag pf-tag-pin">PIN</span>` : "";
+      const stateText = !enabled
+        ? "已停用"
+        : isActive
+          ? "当前生效"
+          : "按栈休眠 (0 tok)";
+      const isConfirmDel = pendingEnvDeleteId === e.id;
+
+      card.innerHTML = `
+        <div class="pf-head">
+          <span class="dot ${isActive ? "dot-active" : "dot-sleep"}"></span>
+          <span class="pf-id">${escapeHtml(e.category)}</span>
+          ${scopeTag}
+          ${pinTag}
+          <span class="spacer"></span>
+          <span class="arch-meta">${stateText}</span>
+        </div>
+        <div class="pf-rule">${escapeHtml(e.value)}</div>
+        <div class="pf-foot">
+          <span class="pf-tag">${escapeHtml(e.id)}</span>
+          <div class="pf-actions">
+            <button class="btn btn-sm" data-env-act="edit" type="button">编辑</button>
+            <button class="btn btn-sm" data-env-act="pin" type="button">${e.pinned ? "取消 Pin" : "Pin"}</button>
+            <button class="btn btn-sm" data-env-act="toggle" type="button">${enabled ? "停用" : "启用"}</button>
+            <button class="btn btn-sm btn-danger" data-env-act="remove" type="button">${isConfirmDel ? "确认删除?" : "删除"}</button>
+          </div>
+        </div>
+      `;
+
+      card.querySelector('[data-env-act="edit"]').addEventListener("click", () => {
+        openEnvEntryFormForEdit(e);
+      });
+      card.querySelector('[data-env-act="pin"]').addEventListener("click", () => {
+        handleMutateHostEnv({ action: "toggle_pin", id: e.id });
+      });
+      card.querySelector('[data-env-act="toggle"]').addEventListener("click", () => {
+        handleMutateHostEnv({ action: "toggle_enabled", id: e.id });
+      });
+      card.querySelector('[data-env-act="remove"]').addEventListener("click", () => {
+        if (pendingEnvDeleteId === e.id) {
+          pendingEnvDeleteId = null;
+          handleMutateHostEnv({ action: "remove", id: e.id });
+        } else {
+          pendingEnvDeleteId = e.id;
+          renderHostEnvModal(hostEnvState);
+          setTimeout(() => {
+            if (pendingEnvDeleteId === e.id) {
+              pendingEnvDeleteId = null;
+              if (hostEnvState) renderHostEnvModal(hostEnvState);
+            }
+          }, 4000);
+        }
+      });
+
+      listEl.appendChild(card);
+    }
+  }
+
+  // Preview section
+  const mdPreview = (preview.markdown || "").trim();
+  $("env-preview-summary").textContent = `展开实时注入预览（Section 1 · ${preview.active_count || 0} 项 · ~${est} tok）`;
+  $("env-preview-pre").textContent = mdPreview || "（当前无激活的本机常驻环境条目）";
+  $("env-path-note").textContent = `档案位置：${data.profile_path || ""}`;
+
+  // If backend also re-rendered current workspace's HANDOFF.md, sync detail workbench immediately
+  if (data.dashboard && activeView === "detail") {
+    renderDashboard(data.dashboard, false);
+  }
+}
+
+async function openHostEnvModal() {
+  pendingEnvDeleteId = null;
+  resetEnvEntryForm();
+  $("env-entry-form").classList.remove("open");
+  $("env-modal").classList.add("open");
+  try {
+    const res = await callTool("get_host_env", { workspace: getActiveHostEnvWorkspace() });
+    if (res && res.structuredContent) {
+      renderHostEnvModal(res.structuredContent);
+    }
+  } catch (err) {
+    showToast(err.message || "加载本机环境档案失败");
+  }
+}
+
+function closeHostEnvModal() {
+  pendingEnvDeleteId = null;
+  $("env-modal").classList.remove("open");
+}
+
+async function handleMutateHostEnv(payload) {
+  try {
+    const res = await callTool("mutate_host_env", {
+      workspace: getActiveHostEnvWorkspace(),
+      auto_render: true,
+      ...payload,
+    });
+    if (res && res.structuredContent) {
+      renderHostEnvModal(res.structuredContent);
+      if (res.structuredContent.notice) {
+        showToast(res.structuredContent.notice);
+      }
+    }
+  } catch (err) {
+    showToast(err.message || "更新本机环境失败");
+  }
+}
+
+async function handleMutateRepoGitIdentity(payload) {
+  const ws = getActiveHostEnvWorkspace();
+  if (!ws) {
+    showToast("请先打开一个 Git 工作区详情页");
+    return;
+  }
+  try {
+    const res = await callTool("mutate_repo_git_identity", {
+      workspace: ws,
+      auto_render: true,
+      ...payload,
+    });
+    if (res && res.structuredContent) {
+      renderHostEnvModal(res.structuredContent);
+      if (res.structuredContent.notice) {
+        showToast(res.structuredContent.notice);
+      }
+    }
+  } catch (err) {
+    showToast(err.message || "更新当前仓库 Git 身份失败");
+  }
+}
+
+async function handleEnvEntryFormSubmit(e) {
+  e.preventDefault();
+  const category = $("env-cat-input").value.trim();
+  const value = $("env-val-input").value.trim();
+  if (!category) {
+    showToast("请填写环境分类（如 Python / Java / C++）");
+    $("env-cat-input").focus();
+    return;
+  }
+  if (!value) {
+    showToast("请填写具体环境描述");
+    $("env-val-input").focus();
+    return;
+  }
+  const selScope = $("env-scope-select").value;
+  const scope = selScope === "custom"
+    ? ($("env-scope-custom").value.trim() || "always")
+    : selScope;
+  const entryId = $("env-edit-id").value.trim();
+  const pinned = $("env-pin-check").checked;
+
+  await handleMutateHostEnv({
+    action: "upsert",
+    id: entryId || undefined,
+    category,
+    value,
+    scope,
+    pinned,
+  });
+  resetEnvEntryForm();
+  $("env-entry-form").classList.remove("open");
+}
+
 async function copyTextSafe(text, label = "交接包") {
   if (!text || !text.trim()) {
     showToast("暂无可复制内容");
@@ -959,6 +1255,7 @@ function exitToGallery() {
 function bindEvents() {
   // Gallery events
   $("gal-search").addEventListener("input", renderGallery);
+  $("btn-gal-host-env").addEventListener("click", openHostEnvModal);
   $("btn-gal-refresh").addEventListener("click", () => refreshGallery(false));
   $("btn-gal-add-toggle").addEventListener("click", () => {
     const bar = $("gal-add-bar");
@@ -972,11 +1269,14 @@ function bindEvents() {
   });
 
   // Detail header & footer exit events
+  $("btn-detail-host-env").addEventListener("click", openHostEnvModal);
   $("btn-back-gallery").addEventListener("click", exitToGallery);
   $("btn-footer-exit").addEventListener("click", exitToGallery);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if ($("copy-modal").classList.contains("open")) {
+      if ($("env-modal").classList.contains("open")) {
+        closeHostEnvModal();
+      } else if ($("copy-modal").classList.contains("open")) {
         $("copy-modal").classList.remove("open");
       } else if (activeView === "detail") {
         exitToGallery();
@@ -1062,6 +1362,60 @@ function bindEvents() {
       showToast("已全选，请按 Ctrl+C 复制");
     }
   });
+
+  // Host Env modal events
+  $("btn-env-modal-close").addEventListener("click", closeHostEnvModal);
+  $("env-modal").addEventListener("click", (e) => {
+    if (e.target === $("env-modal")) closeHostEnvModal();
+  });
+  $("btn-env-detect").addEventListener("click", () => {
+    handleMutateHostEnv({ action: "detect_init" });
+  });
+  $("btn-env-save-git-def").addEventListener("click", () => {
+    handleMutateHostEnv({
+      action: "set_git_default",
+      name: $("env-git-def-name").value.trim(),
+      email: $("env-git-def-email").value.trim(),
+    });
+  });
+  $("chk-env-auto-detect").addEventListener("change", () => {
+    handleMutateHostEnv({
+      action: "toggle_auto_detect",
+      auto_detect: $("chk-env-auto-detect").checked,
+    });
+  });
+  $("btn-env-save-git-loc").addEventListener("click", () => {
+    const name = $("env-git-loc-name").value.trim();
+    const email = $("env-git-loc-email").value.trim();
+    if (!name && !email) {
+      showToast("请至少填写项目专用的 user.name 或 user.email");
+      return;
+    }
+    handleMutateRepoGitIdentity({ action: "set", name, email });
+  });
+  $("btn-env-reset-git-loc").addEventListener("click", () => {
+    handleMutateRepoGitIdentity({ action: "reset" });
+  });
+  $("btn-env-toggle-form").addEventListener("click", () => {
+    const form = $("env-entry-form");
+    if (form.classList.contains("open") && !$("env-edit-id").value) {
+      form.classList.remove("open");
+    } else {
+      resetEnvEntryForm();
+      form.classList.add("open");
+      $("env-cat-input").focus();
+    }
+  });
+  $("btn-env-form-cancel").addEventListener("click", () => {
+    resetEnvEntryForm();
+    $("env-entry-form").classList.remove("open");
+  });
+  $("env-scope-select").addEventListener("change", () => {
+    const isCustom = $("env-scope-select").value === "custom";
+    $("env-scope-custom").style.display = isCustom ? "block" : "none";
+    if (isCustom) $("env-scope-custom").focus();
+  });
+  $("env-entry-form").addEventListener("submit", handleEnvEntryFormSubmit);
 }
 
 // Register SDK handlers BEFORE connect()

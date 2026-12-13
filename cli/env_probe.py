@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import env_profile
 from .token_utils import normalize_rel_path
 
 IGNORED_DIRS = {
@@ -291,6 +292,30 @@ def _probe_tech_stack(workspace: Path) -> Dict[str, Any]:
         markers.append("Dockerfile")
         stacks.append("Docker")
 
+    if (workspace / "pom.xml").is_file():
+        markers.append("pom.xml")
+        stacks.extend(["Java", "Maven"])
+        commands.setdefault("build", "mvn package")
+        commands.setdefault("test", "mvn test")
+    elif (workspace / "build.gradle").is_file() or (workspace / "build.gradle.kts").is_file():
+        g_marker = "build.gradle.kts" if (workspace / "build.gradle.kts").is_file() else "build.gradle"
+        markers.append(g_marker)
+        stacks.extend(["Java", "Gradle"])
+        commands.setdefault("build", "gradle build")
+        commands.setdefault("test", "gradle test")
+
+    if (workspace / "CMakeLists.txt").is_file():
+        markers.append("CMakeLists.txt")
+        stacks.extend(["C/C++", "CMake"])
+    if (workspace / "vcpkg.json").is_file():
+        markers.append("vcpkg.json")
+        stacks.append("C/C++")
+    if (workspace / "meson.build").is_file():
+        markers.append("meson.build")
+        stacks.append("C/C++")
+    if any(workspace.glob("*.sln")) or any(workspace.glob("*.vcxproj")):
+        stacks.append("C/C++")
+
     if (workspace / "plugin.json").is_file():
         markers.append("plugin.json")
         stacks.append("Antigravity Plugin")
@@ -510,11 +535,17 @@ def probe_workspace(workspace_root: Path) -> Dict[str, Any]:
     tech_stack = _probe_tech_stack(ws)
     shallow_tree = _probe_shallow_tree(ws, max_depth=2)
     file_symbols = _probe_changed_symbols(ws, git_info["changed_files"])
+    host_env = env_profile.resolve_host_env(
+        ws,
+        tech_stack=tech_stack,
+        is_git_repo=bool(git_info.get("is_git_repo")),
+    )
 
     return {
         "workspace_root": str(ws),
         "git": git_info,
         "tech_stack": tech_stack,
+        "host_env": host_env,
         "shallow_tree": shallow_tree,
         "file_symbols": file_symbols,
         "changed_files": git_info["changed_files"],
