@@ -16,7 +16,7 @@
   - 项目状态统一保存在目标工作区内的 `.handoff/state.json`、`.handoff/HANDOFF.md` 与 `.handoff/archive/`，自动写入 `.git/info/exclude` 隐藏，**绝不污染目标仓库的 `git status` 或 `.gitignore`**。
 - **零主对话上下文污染**：
   - 彻底脱离 `agy` CLI 与 Language Server RPC 依赖。
-  - MCP Server 向主对话**仅暴露 1 个入口工具** `open_dev_handoff`；其余 13 个面板内部 CRUD / 看板 / 本机环境工具（`list_packs`、`get_dashboard`、`set_workspace`、`save_handoff`、`rerender_handoff`、`mutate_pitfall`、`copy_handoff`、`read_archive`、`reset_handoff`、`open_handoff_folder`、`get_host_env`、`mutate_host_env`、`mutate_repo_git_identity`）全部严格声明 `visibility: ["app"]`。
+  - MCP Server 向主对话**仅暴露 2 个懒加载工具**：`open_dev_handoff`（面板入口）与 `dev_handoff_run`（免沙箱/免审批两段式执行器，`prepare` 在 `≤ 40k` 字符 / `≤ 14k` Token 内直接内联返回脱水 brief、`assemble` 先原子落盘 `delta.json` 留痕并带子进程超时保护）；其余 13 个面板内部 CRUD / 看板 / 本机环境工具（`list_packs`、`get_dashboard`、`set_workspace`、`save_handoff`、`rerender_handoff`、`mutate_pitfall`、`copy_handoff`、`read_archive`、`reset_handoff`、`open_handoff_folder`、`get_host_env`、`mutate_host_env`、`mutate_repo_git_identity`）全部严格声明 `visibility: ["app"]`。
   - 载入交接包仅使用官方 `updateModelContext()` 挂载或写入系统剪贴板，**严禁自动发送消息或脆弱 DOM 注入**。
 - **两段式本地流水线（`prepare` → `delta.json` → `assemble`）**：
   1. **`prepare`**：纯 Python 确定性探测（Git 分支/HEAD/近期提交/展开的脏文件状态/diff stat、技术栈与常用命令、2 层过滤目录树、近期变更文件 AST/正则符号骨架）+ 对话日志脱水（`≥ 75%` 压缩率、`≤ 28k` Token 门控，保留用户意图与末尾未解决报错）→ 生成 `.handoff/pending_brief.md`。
@@ -175,7 +175,7 @@ Lightweight local working-memory & low-token handoff engine for multi-session co
 - **Pure Local Working Memory**: Zero cloud services, zero vector databases. All state lives in human-readable `.handoff/state.json`, `.handoff/HANDOFF.md`, and `.handoff/archive/` inside each workspace, automatically hidden from Git via `.git/info/exclude` (zero `.gitignore` pollution).
 - **Zero Main-Chat Context Pollution**:
   - Zero `agy` CLI or Language Server RPC dependencies.
-  - The MCP server exposes **only 1 entry tool** (`open_dev_handoff`) to the main conversation; all 13 panel CRUD/dashboard/host-env tools (`list_packs`, `get_dashboard`, `set_workspace`, `save_handoff`, `rerender_handoff`, `mutate_pitfall`, `copy_handoff`, `read_archive`, `reset_handoff`, `open_handoff_folder`, `get_host_env`, `mutate_host_env`, `mutate_repo_git_identity`) strictly declare `visibility: ["app"]`.
+  - The MCP server exposes **only 2 lazy-loaded tools** to the main conversation: `open_dev_handoff` (panel entrypoint) and `dev_handoff_run` (zero-sandbox, timeout-protected pipeline runner that inlines `pending_brief.md` within threshold and atomically persists `delta.json` before assembling); all 13 panel CRUD/dashboard/host-env tools (`list_packs`, `get_dashboard`, `set_workspace`, `save_handoff`, `rerender_handoff`, `mutate_pitfall`, `copy_handoff`, `read_archive`, `reset_handoff`, `open_handoff_folder`, `get_host_env`, `mutate_host_env`, `mutate_repo_git_identity`) strictly declare `visibility: ["app"]`.
   - Loading a handoff pack into a new session never auto-sends or relies on fragile DOM injection (uses official `updateModelContext()` + clipboard fallback).
 - **Two-Stage Local Pipeline (`prepare` → `delta.json` → `assemble`)**:
   1. `prepare`: Deterministic Python 3 stdlib probing (Git branch/HEAD/recent commits/expanded dirty status/diff stat, tech stack & commands, 2-level tree, changed-file AST/regex symbol skeletons) + transcript dehydration (`>= 75%` compression, `<= 28k` token gate, preserving user intent & last unresolved error) → writes `.handoff/pending_brief.md`.

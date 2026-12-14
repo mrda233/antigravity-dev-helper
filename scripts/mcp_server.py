@@ -47,6 +47,10 @@ APP_URI = "ui://dev-handoff/panel.html"
 SERVER_INFO = {"name": "antigravity-dev-helper", "version": __version__}
 MAX_RECENT_WORKSPACES = 16
 PACK_ACCENTS = ("#60a5fa", "#34d399", "#a78bfa", "#f59e0b", "#38bdf8", "#f472b6")
+DEFAULT_CLI_TIMEOUT_SEC = 45.0
+MAX_CLI_TIMEOUT_SEC = 180.0
+DEFAULT_INLINE_BRIEF_MAX_CHARS = 40_000
+DEFAULT_INLINE_BRIEF_MAX_TOKENS = 14_000
 
 
 def _send(msg: Dict[str, Any]) -> None:
@@ -1125,6 +1129,355 @@ class DevHandoffServer:
             "structuredContent": payload,
         }
 
+    def _run_cli_subprocess(
+        self,
+        cli_args: List[str],
+        timeout_sec: float = DEFAULT_CLI_TIMEOUT_SEC,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Invoke `cli/main.py` in an isolated child Python 3 process (using this server's
+        real `sys.executable`) with a hard wall-clock timeout so a hung Git call or
+        corrupt filesystem can never stall the long-lived stdio MCP server.
+        """
+        safe_timeout = max(0.5, min(float(timeout_sec), MAX_CLI_TIMEOUT_SEC))
+        cmd = [sys.executable, "-X", "utf8", str(self.plugin_root / "cli" / "main.py"), *cli_args]
+        env = os.environ.copy()
+        env[env_profile.DATA_DIR_ENV_VAR] = str(self.data_dir)
+        env["PYTHONUTF8"] = "1"
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(self.plugin_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=safe_timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            return False, {
+                "ok": False,
+                "timed_out": True,
+                "timeout_sec": safe_timeout,
+                "error": f"CLI subprocess timed out after {safe_timeout:.1f}s and was terminated cleanly.",
+            }
+        except Exception as exc:
+            return False, {
+                "ok": False,
+                "error": f"Failed to spawn CLI subprocess: {exc}",
+            }
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        parsed: Optional[Dict[str, Any]] = None
+        if stdout:
+            try:
+                obj = json.loads(stdout)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = None
+
+        if proc.returncode != 0:
+            if parsed is not None:
+                parsed.setdefault("ok", False)
+                parsed["returncode"] = proc.returncode
+                return False, parsed
+            err_msg = stderr or stdout or f"CLI exited with code {proc.returncode}"
+            return False, {"ok": False, "returncode": proc.returncode, "error": err_msg}
+
+        if parsed is None:
+            return False, {
+                "ok": False,
+                "error": f"Unexpected non-JSON CLI output: {(stdout or stderr)[:400]}",
+            }
+        return True, parsed
+
+    def tool_dev_handoff_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Single lazy-loaded main-chat MCP tool for zero-sandbox, zero-approval handoff execution:
+          - prepare      : Probe + dehydrate -> writes .handoff/pending_brief.md & inlines brief when within threshold
+          - assemble     : Atomically persists .handoff/delta.json first, then rolls state & renders HANDOFF.md
+          - render       : Re-render HANDOFF.md from existing state.json + live probe
+          - probe        : Run deterministic workspace/Git/stack/host_env probe
+          - search       : Search local Antigravity conversations by title keyword
+          - env_profile  : Manage user-level persistent Host Env profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin)
+          - git_identity : Inspect/set/reset repo-local Git commit identity override (show|set|reset)
+        """
+        action = str(args.get("action") or "").strip().lower()
+        try:
+            timeout_sec = float(args.get("timeout_sec", DEFAULT_CLI_TIMEOUT_SEC))
+        except Exception:
+            timeout_sec = DEFAULT_CLI_TIMEOUT_SEC
+
+        def _require_ws() -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+            raw_ws = str(args.get("workspace") or "").strip()
+            if not raw_ws:
+                return None, {"isError": True, "content": [{"type": "text", "text": f"action='{action}' requires an explicit 'workspace' directory path."}]}
+            cand = Path(raw_ws).expanduser()
+            if not cand.is_dir():
+                return None, {"isError": True, "content": [{"type": "text", "text": f"Workspace directory does not exist: {raw_ws}"}]}
+            ws_res = cand.resolve()
+            self._record_workspace(ws_res)
+            return ws_res, None
+
+        if action == "prepare":
+            ws, err = _require_ws()
+            if err is not None or ws is None:
+                return err  # type: ignore[return-value]
+            cli_args = ["prepare", "--workspace", str(ws)]
+            if args.get("conv_id"):
+                cli_args.extend(["--conv-id", str(args["conv_id"]).strip()])
+            if args.get("transcript"):
+                cli_args.extend(["--transcript", str(args["transcript"]).strip()])
+            if args.get("after_step") is not None:
+                cli_args.extend(["--after-step", str(int(args["after_step"]))])
+            if args.get("full"):
+                cli_args.append("--full")
+            if args.get("max_tokens") is not None:
+                cli_args.extend(["--max-tokens", str(int(args["max_tokens"]))])
+
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": str(data.get("error") or "prepare failed")}],
+                    "structuredContent": data,
+                }
+
+            brief_path = Path(str(data.get("brief_path") or (rolling_engine.handoff_dir(ws) / rolling_engine.PENDING_BRIEF_NAME)))
+            brief_text = ""
+            if brief_path.is_file():
+                brief_text = brief_path.read_text(encoding="utf-8", errors="replace")
+            brief_chars = len(brief_text)
+            brief_toks = int(data.get("brief_tokens_est") or token_utils.estimate_tokens(brief_text))
+
+            try:
+                inline_max_chars = max(256, int(args.get("inline_max_chars", DEFAULT_INLINE_BRIEF_MAX_CHARS)))
+            except Exception:
+                inline_max_chars = DEFAULT_INLINE_BRIEF_MAX_CHARS
+            try:
+                inline_max_tokens = max(64, int(args.get("inline_max_tokens", DEFAULT_INLINE_BRIEF_MAX_TOKENS)))
+            except Exception:
+                inline_max_tokens = DEFAULT_INLINE_BRIEF_MAX_TOKENS
+
+            metrics = data.get("dehydration_metrics") or {}
+            comp_pct = round(float(metrics.get("compression_ratio", 0.0)) * 100, 1)
+            can_inline = bool(brief_text) and brief_chars <= inline_max_chars and brief_toks <= inline_max_tokens
+
+            data["brief_chars"] = brief_chars
+            data["brief_inlined"] = can_inline
+            data["inline_thresholds"] = {
+                "max_chars": inline_max_chars,
+                "max_tokens": inline_max_tokens,
+            }
+
+            if can_inline:
+                data["pending_brief_markdown"] = brief_text
+                text_out = (
+                    f"[prepare ok] target_round=R{data.get('target_round', '?')} | "
+                    f"compression={comp_pct}% | brief=~{brief_toks} tok ({brief_chars} chars) | "
+                    f"brief_path={brief_path}\n\n{brief_text}"
+                )
+            else:
+                text_out = (
+                    f"[prepare ok — brief exceeded inline threshold ({brief_chars} chars / ~{brief_toks} tok > "
+                    f"{inline_max_chars} chars / {inline_max_tokens} tok), saved to disk only]\n"
+                    f"target_round=R{data.get('target_round', '?')} | compression={comp_pct}%\n"
+                    f"Read `{brief_path}` in slices via `read_file` before calling `dev_handoff_run(action='assemble', ...)`."
+                )
+
+            return {
+                "content": [{"type": "text", "text": text_out}],
+                "structuredContent": data,
+            }
+
+        if action == "assemble":
+            ws, err = _require_ws()
+            if err is not None or ws is None:
+                return err  # type: ignore[return-value]
+            hdir = rolling_engine.handoff_dir(ws)
+            delta_path = (
+                Path(str(args["delta_path"])).expanduser().resolve()
+                if args.get("delta_path")
+                else (hdir / rolling_engine.DELTA_FILE_NAME)
+            )
+            delta_persisted = False
+
+            if "delta" in args and args["delta"] is not None:
+                raw_delta = args["delta"]
+                if isinstance(raw_delta, str):
+                    try:
+                        parsed_delta = json.loads(raw_delta)
+                    except Exception as exc:
+                        return {
+                            "isError": True,
+                            "content": [{"type": "text", "text": f"Invalid delta JSON string: {exc}"}],
+                        }
+                elif isinstance(raw_delta, dict):
+                    parsed_delta = raw_delta
+                else:
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "Invalid 'delta' argument: must be a JSON object or JSON object string."}],
+                    }
+                if not isinstance(parsed_delta, dict):
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": "Invalid 'delta' argument: root must be a JSON object."}],
+                    }
+                # Always persist delta.json atomically on disk BEFORE assembling (audit trail & retry safety)
+                hdir.mkdir(parents=True, exist_ok=True)
+                token_utils.ensure_git_exclude(ws)
+                token_utils.atomic_write_text(
+                    delta_path,
+                    json.dumps(parsed_delta, ensure_ascii=False, indent=2) + "\n",
+                )
+                delta_persisted = True
+            elif not delta_path.is_file():
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": f"delta.json not found at {delta_path}. Pass 'delta' object or write delta.json first."}],
+                }
+
+            cli_args = ["assemble", "--workspace", str(ws), "--delta", str(delta_path)]
+            if args.get("conv_id"):
+                cli_args.extend(["--conv-id", str(args["conv_id"]).strip()])
+            if args.get("ttl_rounds") is not None:
+                cli_args.extend(["--ttl-rounds", str(int(args["ttl_rounds"]))])
+            if args.get("max_tokens") is not None:
+                cli_args.extend(["--max-tokens", str(int(args["max_tokens"]))])
+            if args.get("host_env_budget") is not None:
+                cli_args.extend(["--host-env-budget", str(int(args["host_env_budget"]))])
+            if args.get("no_guardrails"):
+                cli_args.append("--no-guardrails")
+            if args.get("use_cached_probe"):
+                cli_args.append("--use-cached-probe")
+            if args.get("dry_run"):
+                cli_args.append("--dry-run")
+
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            data["delta_path"] = str(delta_path)
+            data["delta_persisted"] = delta_persisted
+            if not ok:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": str(data.get("error") or "assemble failed")}],
+                    "structuredContent": data,
+                }
+
+            summary = (
+                f"[assemble ok] Round {data.get('current_round', '?')} | "
+                f"core={data.get('core_tokens_est', 0)}/4000 + host_env={data.get('host_env_tokens_est', 0)}/{data.get('host_env_budget', 500)} "
+                f"= {data.get('total_tokens_est', 0)}/{data.get('total_max_tokens', 4500)} tok | "
+                f"trim={data.get('trim_applied', 'none')} | "
+                f"pitfalls={data.get('active_pitfalls_count', 0)} active / {data.get('sleeping_pitfalls_count', 0)} sleeping / "
+                f"{data.get('newly_archived_pitfalls_count', 0)} archived | "
+                f"handoff={data.get('handoff_path', '')}"
+            )
+            return {
+                "content": [{"type": "text", "text": summary}],
+                "structuredContent": data,
+            }
+
+        if action == "render":
+            ws, err = _require_ws()
+            if err is not None or ws is None:
+                return err  # type: ignore[return-value]
+            cli_args = ["render", "--workspace", str(ws)]
+            if args.get("max_tokens") is not None:
+                cli_args.extend(["--max-tokens", str(int(args["max_tokens"]))])
+            if args.get("host_env_budget") is not None:
+                cli_args.extend(["--host-env-budget", str(int(args["host_env_budget"]))])
+            if args.get("no_guardrails"):
+                cli_args.append("--no-guardrails")
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "render failed")}], "structuredContent": data}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
+
+        if action == "probe":
+            ws, err = _require_ws()
+            if err is not None or ws is None:
+                return err  # type: ignore[return-value]
+            ok, data = self._run_cli_subprocess(["probe", "--workspace", str(ws)], timeout_sec=timeout_sec)
+            if not ok:
+                return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "probe failed")}], "structuredContent": data}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
+
+        if action == "search":
+            cli_args = ["search"]
+            if args.get("query"):
+                cli_args.extend(["--query", str(args["query"])])
+            if args.get("limit") is not None:
+                cli_args.extend(["--limit", str(int(args["limit"]))])
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "search failed")}], "structuredContent": data}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
+
+        if action == "env_profile":
+            subaction = str(args.get("subaction") or "show").strip().lower()
+            valid_sub = ("show", "init", "set", "set-git-identity", "remove", "enable", "disable", "pin", "unpin")
+            if subaction not in valid_sub:
+                return {"isError": True, "content": [{"type": "text", "text": f"Invalid env_profile subaction '{subaction}'. Expected one of {valid_sub}."}]}
+            cli_args = ["env-profile", subaction]
+            if args.get("workspace"):
+                cli_args.extend(["--workspace", str(Path(str(args["workspace"])).expanduser().resolve())])
+            if args.get("id"):
+                cli_args.extend(["--id", str(args["id"]).strip()])
+            if args.get("category"):
+                cli_args.extend(["--category", str(args["category"]).strip()])
+            if args.get("value"):
+                cli_args.extend(["--value", str(args["value"]).strip()])
+            if args.get("scope"):
+                cli_args.extend(["--scope", str(args["scope"]).strip()])
+            if args.get("pinned") is True:
+                cli_args.append("--pinned")
+            elif args.get("pinned") is False:
+                cli_args.append("--no-pinned")
+            if args.get("disabled"):
+                cli_args.append("--disabled")
+            if args.get("name") is not None:
+                cli_args.extend(["--name", str(args["name"])])
+            if args.get("email") is not None:
+                cli_args.extend(["--email", str(args["email"])])
+            if args.get("force"):
+                cli_args.append("--force")
+            if args.get("render"):
+                cli_args.append("--render")
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "env_profile failed")}], "structuredContent": data}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
+
+        if action == "git_identity":
+            ws, err = _require_ws()
+            if err is not None or ws is None:
+                return err  # type: ignore[return-value]
+            subaction = str(args.get("subaction") or "show").strip().lower()
+            valid_sub = ("show", "set", "reset")
+            if subaction not in valid_sub:
+                return {"isError": True, "content": [{"type": "text", "text": f"Invalid git_identity subaction '{subaction}'. Expected one of {valid_sub}."}]}
+            cli_args = ["git-identity", subaction, "--workspace", str(ws)]
+            if args.get("name") is not None:
+                cli_args.extend(["--name", str(args["name"])])
+            if args.get("email") is not None:
+                cli_args.extend(["--email", str(args["email"])])
+            if args.get("render"):
+                cli_args.append("--render")
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "git_identity failed")}], "structuredContent": data}
+            return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
+
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"Unsupported action '{action}'. Expected one of: prepare, assemble, render, probe, search, env_profile, git_identity."}],
+        }
+
     # ---- JSON-RPC 2.0 Dispatcher ----
 
     def list_tools_payload(self) -> List[Dict[str, Any]]:
@@ -1148,6 +1501,56 @@ class DevHandoffServer:
                             {"type": "global", "title": "Dev 助手"},
                         ]
                     },
+                },
+            },
+            {
+                "name": "dev_handoff_run",
+                "title": "Run Dev Handoff Pipeline",
+                "description": (
+                    "Lazy MCP runner for dev-handoff without terminal sandbox retries: "
+                    "prepare (writes .handoff/pending_brief.md & inlines brief when <=40k chars / <=14k tok), "
+                    "assemble (atomically persists .handoff/delta.json first, rolls 3-tier memory + pitfall TTL, renders HANDOFF.md), "
+                    "render, probe, search, env_profile, and git_identity."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["prepare", "assemble", "render", "probe", "search", "env_profile", "git_identity"],
+                            "description": "Pipeline action to execute.",
+                        },
+                        "workspace": {"type": "string", "description": "Target workspace root path."},
+                        "conv_id": {"type": "string", "description": "Antigravity conversation UUID (optional for prepare/assemble)."},
+                        "transcript": {"type": "string", "description": "Explicit transcript JSONL path (optional for prepare)."},
+                        "after_step": {"type": "integer", "description": "Incremental step_index watermark (optional for prepare)."},
+                        "full": {"type": "boolean", "description": "Read full transcript ignoring watermark (optional for prepare)."},
+                        "delta": {
+                            "type": "object",
+                            "description": "Structured delta.json object for assemble (atomically persisted to .handoff/delta.json before assembling).",
+                        },
+                        "delta_path": {"type": "string", "description": "Optional custom delta.json path for assemble."},
+                        "subaction": {"type": "string", "description": "Subaction for env_profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin) or git_identity (show|set|reset)."},
+                        "id": {"type": "string", "description": "Entry ID for env_profile."},
+                        "category": {"type": "string", "description": "Category label for env_profile set."},
+                        "value": {"type": "string", "description": "Environment description for env_profile set."},
+                        "scope": {"type": "string", "description": "Scope for env_profile set ('always' or 'stack:java', etc.)."},
+                        "pinned": {"type": "boolean", "description": "Pin flag for env_profile set."},
+                        "disabled": {"type": "boolean", "description": "Disabled flag for env_profile set."},
+                        "name": {"type": "string", "description": "Git user.name for env_profile set-git-identity or git_identity set."},
+                        "email": {"type": "string", "description": "Git user.email for env_profile set-git-identity or git_identity set."},
+                        "force": {"type": "boolean", "description": "Overwrite existing entries on env_profile init."},
+                        "render": {"type": "boolean", "description": "Immediately re-render HANDOFF.md after env_profile or git_identity change."},
+                        "query": {"type": "string", "description": "Title substring filter for search."},
+                        "limit": {"type": "integer", "description": "Max results for search."},
+                        "max_tokens": {"type": "integer", "description": "Optional token budget override."},
+                        "host_env_budget": {"type": "integer", "description": "Optional Host Env budget override (default 500)."},
+                        "inline_max_chars": {"type": "integer", "description": "Inline brief char threshold for prepare (default 40000)."},
+                        "inline_max_tokens": {"type": "integer", "description": "Inline brief token threshold for prepare (default 14000)."},
+                        "timeout_sec": {"type": "number", "description": "Subprocess timeout in seconds (default 45, max 180)."},
+                        "dry_run": {"type": "boolean", "description": "Dry-run assemble without mutating state.json / HANDOFF.md."},
+                    },
+                    "required": ["action"],
                 },
             },
             {
@@ -1402,6 +1805,7 @@ class DevHandoffServer:
             args = params.get("arguments") or {}
             dispatch = {
                 "open_dev_handoff": self.tool_open_dev_handoff,
+                "dev_handoff_run": self.tool_dev_handoff_run,
                 "list_packs": self.tool_list_packs,
                 "get_dashboard": self.tool_get_dashboard,
                 "set_workspace": self.tool_set_workspace,

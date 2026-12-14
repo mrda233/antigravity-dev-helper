@@ -35,11 +35,33 @@ Trigger this skill whenever the user asks to:
 
 ---
 
-## Execution SOP (3-Step Two-Stage Pipeline)
+## Execution SOP (Preferred Fast Path: MCP `dev_handoff_run`, 2–3 Turns)
+
+**ALWAYS prefer the lazy MCP tool `dev_handoff_run` on server `antigravity-dev-helper_handoff`** whenever available — it runs in the plugin's long-lived real Python 3 process with **zero terminal sandbox retries, zero approval popups, hard subprocess timeout protection, and works even if the chat's bound workspace was deleted**. Fall back to the CLI commands below only if the MCP server is unavailable.
 
 ### Step 1: Run `prepare` (Deterministic Probe + Transcript Dehydration)
 
-- **Windows (REQUIRED)**: Directly invoke the plugin's bundled Python wrapper `../../scripts/run_python.cmd` (relative to this `SKILL.md`) — do **not** waste turns probing `PATH` or `where python`:
+Call `call_mcp_tool` with:
+- `ServerName`: `"antigravity-dev-helper_handoff"`
+- `ToolName`: `"dev_handoff_run"`
+- `Arguments`:
+  ```json
+  {
+    "action": "prepare",
+    "workspace": "<workspace_root>",
+    "conv_id": "<current_conversation_id>"
+  }
+  ```
+- **Conversation ID rule (IMPORTANT)**: Because the MCP server is a long-lived process, **always pass `conv_id`** explicitly using the current `Conversation ID` from `<user_information>` (or omit only if passing an explicit `transcript` path). To find another local conversation's UUID, call `dev_handoff_run` with `{"action": "search", "query": "<keyword>"}`. Pass `"full": true` to re-summarize from Step 0 instead of incremental steps.
+- **Inline return vs threshold fallback**:
+  - `prepare` always writes `<workspace>/.handoff/pending_brief.md` and `pending_meta.json` on disk.
+  - When the brief is within the inline threshold (`<= 40,000` chars and `<= 14,000` tokens), `dev_handoff_run` returns `brief_inlined: true` with the full brief directly in the tool result — **skip `read_file(pending_brief.md)` and jump straight to Step 2/3!**
+  - When `brief_inlined: false`, read `<workspace>/.handoff/pending_brief.md` via `read_file` in slices before assembling.
+
+<details>
+<summary>Fallback CLI (only if MCP <code>dev_handoff_run</code> is unavailable)</summary>
+
+- **Windows**:
   ```powershell
   & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" prepare --workspace "<workspace_root>" [--conv-id "<uuid>"]
   ```
@@ -47,21 +69,13 @@ Trigger this skill whenever the user asks to:
   ```bash
   python3 -X utf8 "<plugin_root>/cli/main.py" prepare --workspace "<workspace_root>" [--conv-id "<uuid>"]
   ```
-- **Conversation ID resolution**:
-  - Omit `--conv-id` to automatically use the current conversation (`ANTIGRAVITY_CONVERSATION_ID`).
-  - If summarizing another local conversation whose UUID is unknown, locate it first with:
-    ```powershell
-    & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" search --query "<keyword>"
-    ```
-  - Pass `--full` if re-summarizing the same conversation from Step 0 instead of incremental steps.
-
-`prepare` writes `<workspace>/.handoff/pending_brief.md` and `<workspace>/.handoff/pending_meta.json`, and prints compression ratio + estimated brief tokens.
+</details>
 
 ---
 
-### Step 2: Read `pending_brief.md` & Author `.handoff/delta.json`
+### Step 2: Author Structured `delta` Object (Persisted to `.handoff/delta.json`)
 
-Read **only** `<workspace>/.handoff/pending_brief.md`, then write valid UTF-8 JSON to `<workspace>/.handoff/delta.json` matching this exact schema:
+Based **only** on the dehydrated `pending_brief.md` (either inlined from Step 1 or read via `read_file`), prepare a valid JSON object matching this exact schema:
 
 ```json
 {
@@ -120,13 +134,23 @@ Read **only** `<workspace>/.handoff/pending_brief.md`, then write valid UTF-8 JS
 
 ---
 
-### Step 3: Run `assemble` & Report
+### Step 3: Run `assemble` (Auto-Persists `delta.json` First) & Report
 
-Run `assemble` to atomically roll `state.json`, archive full prior `Hot` to `.handoff/archive/round_XX.md`, apply pitfall activation/TTL archiving (`pitfalls_archive.md`), and render `.handoff/HANDOFF.md` (≤ 4,000 tokens):
+Pass the structured `delta` object directly to `dev_handoff_run` — it **atomically writes `<workspace>/.handoff/delta.json` on disk first** (for auditability/retry), then rolls `state.json`, archives full prior `Hot` to `.handoff/archive/round_XX.md`, runs pitfall activation/TTL archiving (`pitfalls_archive.md`), and renders `.handoff/HANDOFF.md` (`<= 4,000` core + `<= 500` host env):
 
-```powershell
-& "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" assemble --workspace "<workspace_root>"
-```
+- `ServerName`: `"antigravity-dev-helper_handoff"`
+- `ToolName`: `"dev_handoff_run"`
+- `Arguments`:
+  ```json
+  {
+    "action": "assemble",
+    "workspace": "<workspace_root>",
+    "conv_id": "<current_conversation_id>",
+    "delta": { "...": "schema from Step 2" }
+  }
+  ```
+
+*(Fallback CLI only if MCP is unavailable: write `<workspace>/.handoff/delta.json` via `write_file`, then run `& "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" assemble --workspace "<workspace_root>"`.)*
 
 Finally, report concisely to the user:
 - Clickable link to `<workspace>/.handoff/HANDOFF.md` (and archived `round_XX.md` / `pitfalls_archive.md` if generated)
@@ -148,7 +172,13 @@ When the user states available local toolchains, interpreters, proxies, compiler
 - **Scope selection**:
   - Default `--scope always` (injected in every workspace — best for Python, Git proxy/GCM, general terminal quirks, or whenever the user does not restrict to a language).
   - Use `--scope stack:java`, `--scope stack:cpp`, `--scope stack:node`, `--scope stack:rust`, etc. when the user explicitly scopes an environment to a specific language/toolchain (0 tokens when working in unrelated repos; auto-activated when matching project markers like `pom.xml` / `CMakeLists.txt` are detected).
-- **Commands** (add `--render` when a workspace already has `.handoff/state.json` to refresh `HANDOFF.md` immediately):
+- **Preferred MCP call** (`antigravity-dev-helper_handoff` / `dev_handoff_run`, zero sandbox retries):
+  - Show: `{"action": "env_profile", "subaction": "show", "workspace": "<workspace_root>"}`
+  - Auto-detect init: `{"action": "env_profile", "subaction": "init", "workspace": "<workspace_root>"}`
+  - Add/update entry: `{"action": "env_profile", "subaction": "set", "category": "Java", "value": "JDK 21 @ D:\\jdk-21", "scope": "stack:java", "workspace": "<workspace_root>", "render": true}`
+  - Set default Git identity: `{"action": "env_profile", "subaction": "set-git-identity", "name": "mrda233", "email": "2696615958@qq.com", "workspace": "<workspace_root>", "render": true}`
+  - Remove / disable: `{"action": "env_profile", "subaction": "remove", "id": "env_java", "workspace": "<workspace_root>", "render": true}`
+- **Fallback CLI commands** (if MCP unavailable; add `--render` when `.handoff/state.json` exists):
   ```powershell
   # Inspect current profile + resolved active preview & 500-token usage
   & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" env-profile show --workspace "<workspace_root>"
@@ -176,6 +206,11 @@ Git commit identity follows strict precedence:
 3. **Git global config** (`~/.gitconfig`).
 
 When the user asks to view, override, or reset the current repository's Git commit identity in natural language:
+- **Preferred MCP call** (`antigravity-dev-helper_handoff` / `dev_handoff_run`):
+  - Show: `{"action": "git_identity", "subaction": "show", "workspace": "<workspace_root>"}`
+  - Set repo-local override: `{"action": "git_identity", "subaction": "set", "workspace": "<workspace_root>", "name": "Work Name", "email": "dev@corp.com", "render": true}`
+  - Reset to profile default: `{"action": "git_identity", "subaction": "reset", "workspace": "<workspace_root>", "render": true}`
+- **Fallback CLI**:
 ```powershell
 # Inspect effective identity & precedence source (repo_local vs profile_default vs git_global)
 & "<plugin_root>\scripts\run_python.cmd" "<plugin_root>\cli\main.py" git-identity show --workspace "<workspace_root>"
@@ -189,9 +224,11 @@ When the user asks to view, override, or reset the current repository's Git comm
 
 ---
 
-## Degraded Fallback (When Bound Workspace Is Deleted / `run_command` Blocked)
+## Degraded Fallback (When Bound Workspace Is Deleted / MCP & `run_command` Both Unavailable)
 
-If the conversation's bound workspace has been deleted on disk (or `run_command` is blocked so the CLI cannot run `prepare`/`assemble`):
+First, **try `dev_handoff_run`** passing the real target `workspace` and current `conv_id` — because the MCP server runs independently of the chat's deleted cwd, it usually succeeds with zero fallback needed!
+
+Only if **both** MCP `dev_handoff_run` and `run_command` are unavailable:
 
 1. **Do NOT drift into English** or invent an ad-hoc layout. Strictly keep the **user's conversation language** (for Chinese sessions, use Simplified Chinese headings and descriptions; keep paths, Git commands, branch/commit refs, and raw errors verbatim).
 2. **Preserve Persistent Host Env**: Read `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` via `read_file` (if accessible) and include the active persistent environment entries (Python, Git proxy/identity, relevant toolchains) inside Section 1 so the next session never loses host environment setup.

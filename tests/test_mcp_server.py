@@ -133,14 +133,14 @@ class TestDevHandoffMCPServer(unittest.TestCase):
             else:
                 model_visible.append(t)
 
-        # Red line: strictly 1 entrypoint tool exposed to host/model; all others app-only
-        self.assertEqual(len(model_visible), 1)
-        self.assertEqual(model_visible[0]["name"], "open_dev_handoff")
-        meta = model_visible[0]["_meta"]
+        # Red line: strictly 2 lazy tools exposed to host/model (open_dev_handoff + dev_handoff_run); all panel UI tools app-only
+        self.assertEqual({t["name"] for t in model_visible}, {"open_dev_handoff", "dev_handoff_run"})
+        open_tool = next(t for t in model_visible if t["name"] == "open_dev_handoff")
+        meta = open_tool["_meta"]
         self.assertEqual(meta["ui"]["resourceUri"], mcp_server.APP_URI)
         entry_types = {e["type"] for e in meta["com.google.antigravity/ui"]["entrypoints"]}
         self.assertEqual(entry_types, {"aux_pane", "global"})
-        self.assertGreaterEqual(len(app_only), 11)
+        self.assertEqual(len(app_only), 13)
         self.assertTrue({"get_host_env", "mutate_host_env", "mutate_repo_git_identity"}.issubset(set(app_only)))
 
     def test_resources_read_returns_bundled_html(self) -> None:
@@ -277,7 +277,7 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         r1, r2, r3 = [json.loads(ln) for ln in lines]
         self.assertEqual(r1["result"]["serverInfo"]["name"], "antigravity-dev-helper")
-        self.assertEqual(len(r2["result"]["tools"]), 14)
+        self.assertEqual(len(r2["result"]["tools"]), 15)
         self.assertEqual(r3["result"]["structuredContent"]["current_round"], 2)
 
     def test_pack_card_discovery_token_gauge_and_conversation_title(self) -> None:
@@ -395,6 +395,133 @@ class TestDevHandoffMCPServer(unittest.TestCase):
             "arguments": {"workspace": str(self.ws), "action": "remove", "id": proxy_id},
         })
         self.assertTrue(all(e["id"] != proxy_id for e in r7["result"]["structuredContent"]["entries"]))
+
+    def test_dev_handoff_run_prepare_inline_fallback_delta_persist_and_timeout(self) -> None:
+        """Verify lazy MCP runner: inline brief & threshold fallback, delta.json persistence before assemble, subprocess timeout, and env_profile isolation."""
+        transcript = self.root / "sample_transcript.jsonl"
+        transcript.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "修复 app.py 返回值并生成交接包"}),
+                json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "已把 main() 返回值更新为 2 并准备验证。"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1. prepare within inline threshold -> brief returned directly in content + structuredContent AND saved on disk
+        prep_ok = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {
+                "action": "prepare",
+                "workspace": str(self.ws),
+                "transcript": str(transcript),
+            },
+        })
+        self.assertFalse(prep_ok["result"].get("isError"))
+        sc_prep = prep_ok["result"]["structuredContent"]
+        self.assertTrue(sc_prep["brief_inlined"])
+        self.assertIn("Pending Handoff Brief", sc_prep["pending_brief_markdown"])
+        self.assertIn("Pending Handoff Brief", prep_ok["result"]["content"][0]["text"])
+        self.assertTrue(Path(sc_prep["brief_path"]).is_file())
+
+        # 2. prepare exceeding inline threshold -> brief NOT inlined, returns disk pointer & slice-read hint
+        prep_big = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {
+                "action": "prepare",
+                "workspace": str(self.ws),
+                "transcript": str(transcript),
+                "inline_max_chars": 256,
+            },
+        })
+        self.assertFalse(prep_big["result"].get("isError"))
+        sc_big = prep_big["result"]["structuredContent"]
+        self.assertFalse(sc_big["brief_inlined"])
+        self.assertNotIn("pending_brief_markdown", sc_big)
+        self.assertGreater(sc_big["brief_chars"], 256)
+        self.assertIn("read_file", prep_big["result"]["content"][0]["text"])
+
+        # 3. assemble with schema-invalid delta -> delta.json is STILL persisted on disk for audit/retry before failing cleanly
+        bad_asm = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {
+                "action": "assemble",
+                "workspace": str(self.ws),
+                "delta": {"unexpected_only": True},
+            },
+        })
+        self.assertTrue(bad_asm["result"].get("isError"))
+        delta_file = rolling_engine.handoff_dir(self.ws) / "delta.json"
+        self.assertTrue(delta_file.is_file())
+        self.assertTrue(bad_asm["result"]["structuredContent"]["delta_persisted"])
+
+        # 4. assemble with valid delta -> atomically persists delta.json first, rolls R2 -> R3, renders HANDOFF.md
+        valid_delta = {
+            "round_hot": "完成 app.py 返回值修正并验证 dev_handoff_run MCP 快速链路。",
+            "promoted_warm": "R2: Implemented core API.",
+            "merged_cold": "R1: 初始化仓库与核心框架。",
+            "updated_plan": {
+                "completed": ["Phase 1: 核心 API", "Phase 2: MCP 快速链路"],
+                "current_task": "准备下轮扩展",
+                "next_steps": ["补充更多回归验证"],
+            },
+            "pitfall_ops": {"add": [], "merge": [], "retire": []},
+            "focus_files": [{"path": "src/app.py", "reason": "核心入口"}],
+        }
+        asm_ok = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {
+                "action": "assemble",
+                "workspace": str(self.ws),
+                "delta": valid_delta,
+            },
+        })
+        self.assertFalse(asm_ok["result"].get("isError"))
+        sc_asm = asm_ok["result"]["structuredContent"]
+        self.assertTrue(sc_asm["delta_persisted"])
+        self.assertEqual(sc_asm["current_round"], 3)
+        self.assertLessEqual(sc_asm["core_tokens_est"], 4000)
+        self.assertLessEqual(sc_asm["host_env_tokens_est"], 500)
+        self.assertEqual(json.loads(delta_file.read_text(encoding="utf-8"))["round_hot"], valid_delta["round_hot"])
+        handoff_txt = (rolling_engine.handoff_dir(self.ws) / "HANDOFF.md").read_text(encoding="utf-8")
+        self.assertIn("dev_handoff_run MCP 快速链路", handoff_txt)
+
+        # 5. Subprocess timeout guard -> returns structured isError + timed_out=True without crashing MCP server
+        with mock.patch.object(
+            mcp_server.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["python", "cli/main.py"], timeout=1.0),
+        ):
+            to_resp = self._rpc("tools/call", {
+                "name": "dev_handoff_run",
+                "arguments": {"action": "probe", "workspace": str(self.ws), "timeout_sec": 1.0},
+            })
+            self.assertTrue(to_resp["result"].get("isError"))
+            self.assertTrue(to_resp["result"]["structuredContent"]["timed_out"])
+            self.assertIn("timed out", to_resp["result"]["content"][0]["text"].lower())
+
+        # 6. env_profile & git_identity via dev_handoff_run stay isolated to self.data_dir
+        ep_set = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {
+                "action": "env_profile",
+                "subaction": "set",
+                "category": "Java",
+                "value": "JDK 21 @ D:\\jdk-21",
+                "scope": "stack:java",
+            },
+        })
+        self.assertFalse(ep_set["result"].get("isError"))
+        self.assertEqual(
+            Path(ep_set["result"]["structuredContent"]["profile_path"]).parent.resolve(),
+            self.data_dir.resolve(),
+        )
+
+        gid_show = self._rpc("tools/call", {
+            "name": "dev_handoff_run",
+            "arguments": {"action": "git_identity", "subaction": "show", "workspace": str(self.ws)},
+        })
+        self.assertFalse(gid_show["result"].get("isError"))
+        self.assertEqual(gid_show["result"]["structuredContent"]["effective_identity"]["source"], "repo_local")
 
 
 if __name__ == "__main__":
