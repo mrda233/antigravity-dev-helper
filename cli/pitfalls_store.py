@@ -271,19 +271,14 @@ def load_store(pitfalls_path: Optional[Path] = None) -> Tuple[Dict[str, Any], Li
     return store, warnings, False
 
 
-def promote_pitfall(
-    pitfall_id: str,
-    tags: Iterable[Any],
-    rule: str,
-    why: str = "",
-    severity: str = "high",
-    source_project: str = "",
-    pitfalls_path: Optional[Path] = None,
-    data_dir: Optional[Union[str, Path]] = None,
+def _validate_pitfall_record(
+    pitfall_id: Any,
+    tags: Any,
+    rule: Any,
+    why: Any = "",
+    severity: Any = "high",
+    source_project: Any = "",
 ) -> Dict[str, Any]:
-    """
-    Create or update (upsert by `id`) a pitfall in global `PLUGIN_DATA/pitfalls.json`.
-    """
     pid = str(pitfall_id or "").strip()
     if not pid or not _ID_RE.match(pid):
         raise ValueError(
@@ -302,25 +297,45 @@ def promote_pitfall(
     if sev not in VALID_SEVERITIES:
         raise ValueError(f"Invalid pitfall 'severity' ({sev}); expected one of {VALID_SEVERITIES}.")
 
-    clean_why = str(why or "").strip()
-    clean_source = str(source_project or "").strip()
-
-    path = _resolve_store_path(pitfalls_path, data_dir)
-    store, warnings, _ = load_store(path)
-    items = list(store.get("items") or [])
-    today = _utc_today_date()
-
-    operation = "created"
-    new_record = {
+    return {
         "id": pid,
         "tags": clean_tags,
         "severity": sev,
         "rule": clean_rule,
-        "why": clean_why,
-        "source_project": clean_source,
-        "added_at": today,
+        "why": str(why or "").strip(),
+        "source_project": str(source_project or "").strip(),
+        "added_at": _utc_today_date(),
     }
 
+
+def promote_pitfall(
+    pitfall_id: str,
+    tags: Iterable[Any],
+    rule: str,
+    why: str = "",
+    severity: str = "high",
+    source_project: str = "",
+    pitfalls_path: Optional[Path] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    Create or update (upsert by `id`) a pitfall in global `PLUGIN_DATA/pitfalls.json`.
+    """
+    new_record = _validate_pitfall_record(
+        pitfall_id=pitfall_id,
+        tags=tags,
+        rule=rule,
+        why=why,
+        severity=severity,
+        source_project=source_project,
+    )
+    pid = new_record["id"]
+
+    path = _resolve_store_path(pitfalls_path, data_dir)
+    store, warnings, _ = load_store(path)
+    items = list(store.get("items") or [])
+
+    operation = "created"
     replaced = False
     for idx, existing in enumerate(items):
         if existing.get("id") == pid:
@@ -339,6 +354,84 @@ def promote_pitfall(
         "ok": True,
         "operation": operation,
         "id": pid,
+        "total_pitfalls": len(items),
+        "pitfalls_path": str(saved_path),
+        "warnings": warnings,
+    }
+
+
+def promote_pitfalls_batch(
+    entries: Any,
+    *,
+    default_source_project: str = "",
+    pitfalls_path: Optional[Path] = None,
+    data_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    Batch upsert cross-project pitfalls into `PLUGIN_DATA/pitfalls.json` with a single
+    atomic write (`save_store`). Invalid individual entries are skipped with warnings
+    so valid entries still persist cleanly.
+    """
+    if not isinstance(entries, list):
+        return {
+            "ok": False,
+            "attempted": 0,
+            "succeeded": 0,
+            "created": [],
+            "updated": [],
+            "warnings": ["promote_pitfalls must be a JSON array of pitfall objects."],
+            "pitfalls_path": str(_resolve_store_path(pitfalls_path, data_dir)),
+        }
+
+    path = _resolve_store_path(pitfalls_path, data_dir)
+    store, warnings, _ = load_store(path)
+    items = list(store.get("items") or [])
+    id_to_idx = {str(it.get("id") or ""): i for i, it in enumerate(items)}
+
+    created: List[str] = []
+    updated: List[str] = []
+    attempted = len(entries)
+
+    for idx, raw in enumerate(entries):
+        if not isinstance(raw, dict):
+            warnings.append(f"promote_pitfalls[{idx}]: entry must be a JSON object.")
+            continue
+        try:
+            rec = _validate_pitfall_record(
+                pitfall_id=raw.get("id"),
+                tags=raw.get("tags"),
+                rule=raw.get("rule"),
+                why=raw.get("why") or "",
+                severity=raw.get("severity") if raw.get("severity") is not None else "high",
+                source_project=raw.get("source_project") or default_source_project,
+            )
+        except ValueError as exc:
+            warnings.append(f"promote_pitfalls[{idx}]: {exc}")
+            continue
+
+        pid = rec["id"]
+        if pid in id_to_idx:
+            items[id_to_idx[pid]] = rec
+            if pid not in created and pid not in updated:
+                updated.append(pid)
+        else:
+            id_to_idx[pid] = len(items)
+            items.append(rec)
+            created.append(pid)
+
+    succeeded = len(created) + len(updated)
+    saved_path = path
+    if succeeded > 0:
+        store["items"] = items
+        store["updated_at"] = _utc_now_iso()
+        saved_path = save_store(store, path)
+
+    return {
+        "ok": True,
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "created": created,
+        "updated": updated,
         "total_pitfalls": len(items),
         "pitfalls_path": str(saved_path),
         "warnings": warnings,

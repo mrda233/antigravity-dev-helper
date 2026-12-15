@@ -40,8 +40,16 @@ class TestCLISmoke(unittest.TestCase):
         self.assertTrue(prompt_path.is_file())
         self.assertTrue(skill_path.is_file())
         self.assertIn("pitfall_ops", prompt_path.read_text(encoding="utf-8"))
-        self.assertIn("prepare", skill_path.read_text(encoding="utf-8"))
-        self.assertIn("assemble", skill_path.read_text(encoding="utf-8"))
+        skill_text = skill_path.read_text(encoding="utf-8")
+        self.assertIn("prepare", skill_text)
+        self.assertIn("assemble", skill_text)
+        # Fast-path guardrails & slimness checks
+        self.assertLessEqual(len(skill_text.splitlines()), 160)
+        self.assertIn("inline_ready: true", skill_text)
+        self.assertIn("output.txt", skill_text)
+        self.assertIn("promote_pitfalls", skill_text)
+        self.assertIn("[assemble ok]", skill_text)
+        self.assertIn("HANDOFF.md", skill_text)
 
     def test_cli_probe_and_pitfall_list_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

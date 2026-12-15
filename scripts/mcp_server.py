@@ -50,8 +50,21 @@ MAX_RECENT_WORKSPACES = 16
 PACK_ACCENTS = ("#60a5fa", "#34d399", "#a78bfa", "#f59e0b", "#38bdf8", "#f472b6")
 DEFAULT_CLI_TIMEOUT_SEC = 45.0
 MAX_CLI_TIMEOUT_SEC = 180.0
-DEFAULT_INLINE_BRIEF_MAX_CHARS = 40_000
-DEFAULT_INLINE_BRIEF_MAX_TOKENS = 14_000
+PREPARE_INLINE_MAX_BYTES = 3072  # 3 KB hard cap to prevent host output.txt truncation
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "...") -> str:
+    """Truncate text so its UTF-8 byte length is strictly <= max_bytes."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 0:
+        return ""
+    suf_bytes = suffix.encode("utf-8")
+    if len(suf_bytes) >= max_bytes:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    cut = raw[: max_bytes - len(suf_bytes)].decode("utf-8", errors="ignore")
+    return cut + suffix
 
 
 def _send(msg: Dict[str, Any]) -> None:
@@ -1308,11 +1321,220 @@ class DevHandoffServer:
             }
         return True, parsed
 
+    def _build_prepare_slim_payload(
+        self,
+        ws: Path,
+        cli_data: Dict[str, Any],
+        max_bytes: int = PREPARE_INLINE_MAX_BYTES,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """
+        Build a strictly <= 3 KB UTF-8 inline response for `dev_handoff_run(action='prepare')`.
+        Disk artifacts (`pending_brief.md` & `pending_meta.json`) remain full-fidelity for
+        `assemble` and offline fallback, while the live session receives only the minimal
+        context needed to author `delta` in a single follow-up `assemble` call.
+        """
+        state = rolling_engine.load_state(ws)
+        meta = rolling_engine.load_pending_meta(ws) or {}
+        probe_data = meta.get("probe_data") if isinstance(meta.get("probe_data"), dict) else {}
+
+        hdir = rolling_engine.handoff_dir(ws)
+        brief_path = Path(str(cli_data.get("brief_path") or (hdir / rolling_engine.PENDING_BRIEF_NAME)))
+        meta_path = Path(str(cli_data.get("meta_path") or (hdir / rolling_engine.PENDING_META_NAME)))
+        brief_chars = brief_path.stat().st_size if brief_path.is_file() else 0
+        brief_toks = int(cli_data.get("brief_tokens_est") or 0)
+        target_round = int(cli_data.get("target_round") or (int(state.get("current_round", 0)) + 1))
+
+        metrics = cli_data.get("dehydration_metrics") or {}
+        comp_pct = round(float(metrics.get("compression_ratio", 0.0)) * 100, 1)
+
+        mem = state.get("memory") or {}
+        cold_text = str(mem.get("cold") or "").strip()
+        warm_text = str(mem.get("warm") or "").strip()
+        hot_text = str(mem.get("hot") or "").strip()
+
+        plan = state.get("plan") or {}
+        completed_list = [str(x).strip() for x in (plan.get("completed") or []) if str(x).strip()]
+        current_task = str(plan.get("current_task") or "").strip()
+        next_steps = [str(x).strip() for x in (plan.get("next_steps") or []) if str(x).strip()]
+
+        raw_changed = probe_data.get("changed_files") or []
+        changed_files = [str(p).strip() for p in raw_changed if isinstance(p, str) and p.strip()]
+
+        focus_paths = [
+            str(f.get("path") or "").strip()
+            for f in (state.get("focus_files") or [])
+            if isinstance(f, dict) and str(f.get("path") or "").strip()
+        ]
+        active_pitfalls_raw, sleeping_count = pitfall_manager.select_active_pitfalls(
+            state.get("pitfalls") or [],
+            list(changed_files) + focus_paths,
+        )
+        active_pitfalls = [
+            {"id": str(p.get("id") or "?"), "rule": str(p.get("rule") or "").strip()}
+            for p in active_pitfalls_raw
+        ]
+
+        delta_hint = (
+            "delta keys: round_hot, promoted_warm, merged_cold, "
+            "updated_plan{completed,current_task,next_steps}, "
+            "pitfall_ops{add,merge,retire}, focus_files[{path,reason}] | "
+            "assemble optional: promote_pitfalls[{id,tags,rule,why,severity,source_project}]"
+        )
+
+        def _render(
+            cold_val: str,
+            warm_val: str,
+            hot_val: str,
+            comp_items: List[str],
+            pit_items: List[Dict[str, str]],
+            chg_items: List[str],
+            chg_extra: int,
+        ) -> str:
+            lines: List[str] = [
+                f"[prepare ok] inline_ready=true | target_round=R{target_round} | compression={comp_pct}% | brief=~{brief_toks} tok",
+                f"offline_fallback: brief_path={brief_path} | meta_path={meta_path}",
+                f"Cold: {cold_val or '(empty)'}",
+                f"Warm: {warm_val or '(empty)'}",
+                f"Hot: {hot_val or '(empty)'}",
+                f"Plan.completed: {json.dumps(comp_items, ensure_ascii=False)}",
+                f"Plan.current_task: {current_task or '(none)'}",
+                f"Plan.next_steps: {json.dumps(next_steps, ensure_ascii=False)}",
+            ]
+            if pit_items:
+                pit_lines = [f"  - {p['id']}: {p['rule']}" for p in pit_items]
+                sleep_note = f" (+{sleeping_count} sleeping)" if sleeping_count else ""
+                lines.append(f"Active Pitfalls ({len(pit_items)}{sleep_note}):")
+                lines.extend(pit_lines)
+            else:
+                sleep_note = f" ({sleeping_count} sleeping)" if sleeping_count else ""
+                lines.append(f"Active Pitfalls: (none){sleep_note}")
+
+            if chg_items:
+                chg_str = ", ".join(chg_items)
+                if chg_extra > 0:
+                    chg_str += f", ...(+{chg_extra})"
+                lines.append(f"Git Changed/Untracked ({len(changed_files)}): {chg_str}")
+            else:
+                lines.append("Git Changed/Untracked: (clean)")
+
+            lines.append(delta_hint)
+            return "\n".join(lines)
+
+        cur_cold = cold_text
+        cur_warm = warm_text
+        cur_hot = hot_text
+        cur_completed = list(completed_list)
+        cur_pitfalls = [dict(p) for p in active_pitfalls]
+        cur_changed = list(changed_files)
+        cur_changed_extra = 0
+        trimmed_stages: List[str] = []
+
+        text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        def _over() -> bool:
+            return len(text_out.encode("utf-8")) > max_bytes
+
+        # 1. Priority 1: truncate Cold first while preserving Warm / Hot / Plan
+        if _over() and cur_cold:
+            trimmed_stages.append("cold")
+            excess = len(text_out.encode("utf-8")) - max_bytes
+            cold_bytes = len(cur_cold.encode("utf-8"))
+            target_cold = max(0, cold_bytes - excess - 24)
+            cur_cold = (
+                _truncate_utf8_bytes(cur_cold, target_cold, suffix="...(truncated)")
+                if target_cold >= 32
+                else "(truncated; see brief_path)"
+            )
+            text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        # 2. Priority 2: cap changed_files path list
+        for cap in (15, 8, 4):
+            if _over() and len(cur_changed) > cap:
+                if "changed_files" not in trimmed_stages:
+                    trimmed_stages.append("changed_files")
+                cur_changed = changed_files[:cap]
+                cur_changed_extra = len(changed_files) - cap
+                text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        # 3. Priority 3: shorten active pitfall rule text (keep every id)
+        for rule_cap in (120, 70):
+            if _over() and cur_pitfalls:
+                if "pitfall_rules" not in trimmed_stages:
+                    trimmed_stages.append("pitfall_rules")
+                cur_pitfalls = [
+                    {"id": p["id"], "rule": _truncate_utf8_bytes(p["rule"], rule_cap, suffix="...")}
+                    for p in cur_pitfalls
+                ]
+                text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        # 4. Priority 4: trim older Plan.completed entries
+        for comp_cap in (4, 2):
+            if _over() and len(cur_completed) > comp_cap:
+                if "plan_completed" not in trimmed_stages:
+                    trimmed_stages.append("plan_completed")
+                cur_completed = ["..."] + completed_list[-comp_cap:]
+                text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        # 5. Priority 5 (extreme fallback): trim Warm tail, then Hot tail
+        if _over() and cur_warm:
+            trimmed_stages.append("warm")
+            excess = len(text_out.encode("utf-8")) - max_bytes
+            target_warm = max(80, len(cur_warm.encode("utf-8")) - excess - 24)
+            cur_warm = _truncate_utf8_bytes(cur_warm, target_warm, suffix="...(truncated)")
+            text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        if _over() and cur_hot:
+            trimmed_stages.append("hot")
+            excess = len(text_out.encode("utf-8")) - max_bytes
+            target_hot = max(120, len(cur_hot.encode("utf-8")) - excess - 24)
+            cur_hot = _truncate_utf8_bytes(cur_hot, target_hot, suffix="...(truncated)")
+            text_out = _render(cur_cold, cur_warm, cur_hot, cur_completed, cur_pitfalls, cur_changed, cur_changed_extra)
+
+        # 6. Absolute byte-cap guarantee
+        if _over():
+            trimmed_stages.append("hard_cap")
+            text_out = _truncate_utf8_bytes(text_out, max_bytes, suffix="...")
+
+        slim_bytes = len(text_out.encode("utf-8"))
+        structured = {
+            "ok": True,
+            "inline_ready": True,
+            "target_round": target_round,
+            "compression_pct": comp_pct,
+            "brief_path": str(brief_path),
+            "meta_path": str(meta_path),
+            "brief_chars": brief_chars,
+            "brief_tokens_est": brief_toks,
+            "slim_bytes": slim_bytes,
+            "slim_max_bytes": max_bytes,
+            "trimmed": trimmed_stages,
+            "previous_memory": {
+                "cold": cur_cold,
+                "warm": cur_warm,
+                "hot": cur_hot,
+            },
+            "previous_plan": {
+                "completed": cur_completed,
+                "current_task": current_task,
+                "next_steps": next_steps,
+            },
+            "active_pitfalls": cur_pitfalls,
+            "sleeping_pitfalls_count": sleeping_count,
+            "changed_files": cur_changed,
+            "changed_files_total": len(changed_files),
+            "dehydration_metrics": {
+                "compression_ratio": metrics.get("compression_ratio", 0.0),
+                "dehydrated_tokens_est": metrics.get("dehydrated_tokens_est", 0),
+                "rounds_count": metrics.get("rounds_count", 0),
+            },
+        }
+        return text_out, structured
+
     def tool_dev_handoff_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """
         Single lazy-loaded main-chat MCP tool for zero-sandbox, zero-approval handoff execution:
-          - prepare         : Probe + dehydrate -> writes .handoff/pending_brief.md & inlines brief when within threshold
-          - assemble        : Atomically persists .handoff/delta.json first, then rolls state & renders HANDOFF.md
+          - prepare         : Probe + dehydrate -> persists pending_brief.md & pending_meta.json, returns <=3KB slim inline context
+          - assemble        : Atomically persists delta.json first, rolls state & renders HANDOFF.md, optionally batch-promotes pitfalls
           - render          : Re-render HANDOFF.md from existing state.json + live probe
           - probe           : Run deterministic workspace/Git/stack/host_env probe
           - search          : Search local Antigravity conversations by title keyword
@@ -1363,51 +1585,10 @@ class DevHandoffServer:
                     "structuredContent": data,
                 }
 
-            brief_path = Path(str(data.get("brief_path") or (rolling_engine.handoff_dir(ws) / rolling_engine.PENDING_BRIEF_NAME)))
-            brief_text = ""
-            if brief_path.is_file():
-                brief_text = brief_path.read_text(encoding="utf-8", errors="replace")
-            brief_chars = len(brief_text)
-            brief_toks = int(data.get("brief_tokens_est") or token_utils.estimate_tokens(brief_text))
-
-            try:
-                inline_max_chars = max(256, int(args.get("inline_max_chars", DEFAULT_INLINE_BRIEF_MAX_CHARS)))
-            except Exception:
-                inline_max_chars = DEFAULT_INLINE_BRIEF_MAX_CHARS
-            try:
-                inline_max_tokens = max(64, int(args.get("inline_max_tokens", DEFAULT_INLINE_BRIEF_MAX_TOKENS)))
-            except Exception:
-                inline_max_tokens = DEFAULT_INLINE_BRIEF_MAX_TOKENS
-
-            metrics = data.get("dehydration_metrics") or {}
-            comp_pct = round(float(metrics.get("compression_ratio", 0.0)) * 100, 1)
-            can_inline = bool(brief_text) and brief_chars <= inline_max_chars and brief_toks <= inline_max_tokens
-
-            data["brief_chars"] = brief_chars
-            data["brief_inlined"] = can_inline
-            data["inline_thresholds"] = {
-                "max_chars": inline_max_chars,
-                "max_tokens": inline_max_tokens,
-            }
-
-            if can_inline:
-                data["pending_brief_markdown"] = brief_text
-                text_out = (
-                    f"[prepare ok] target_round=R{data.get('target_round', '?')} | "
-                    f"compression={comp_pct}% | brief=~{brief_toks} tok ({brief_chars} chars) | "
-                    f"brief_path={brief_path}\n\n{brief_text}"
-                )
-            else:
-                text_out = (
-                    f"[prepare ok — brief exceeded inline threshold ({brief_chars} chars / ~{brief_toks} tok > "
-                    f"{inline_max_chars} chars / {inline_max_tokens} tok), saved to disk only]\n"
-                    f"target_round=R{data.get('target_round', '?')} | compression={comp_pct}%\n"
-                    f"Read `{brief_path}` in slices via `read_file` before calling `dev_handoff_run(action='assemble', ...)`."
-                )
-
+            text_out, slim_data = self._build_prepare_slim_payload(ws, data)
             return {
                 "content": [{"type": "text", "text": text_out}],
-                "structuredContent": data,
+                "structuredContent": slim_data,
             }
 
         if action == "assemble":
@@ -1484,13 +1665,27 @@ class DevHandoffServer:
                     "structuredContent": data,
                 }
 
+            promoted_note = ""
+            raw_promote = args.get("promote_pitfalls")
+            if raw_promote is not None and raw_promote != [] and not args.get("dry_run"):
+                batch_res = pitfalls_store.promote_pitfalls_batch(
+                    raw_promote,
+                    default_source_project=ws.name,
+                    data_dir=self.data_dir,
+                )
+                data["promoted_pitfalls"] = batch_res
+                p_warns = batch_res.get("warnings") or []
+                promoted_note = f" | promoted={batch_res.get('succeeded', 0)}"
+                if p_warns:
+                    promoted_note += f" (warnings={len(p_warns)}: {p_warns[0]})"
+
             summary = (
                 f"[assemble ok] Round {data.get('current_round', '?')} | "
                 f"core={data.get('core_tokens_est', 0)}/4000 + host_env={data.get('host_env_tokens_est', 0)}/{data.get('host_env_budget', 500)} "
                 f"= {data.get('total_tokens_est', 0)}/{data.get('total_max_tokens', 4500)} tok | "
                 f"trim={data.get('trim_applied', 'none')} | "
                 f"pitfalls={data.get('active_pitfalls_count', 0)} active / {data.get('sleeping_pitfalls_count', 0)} sleeping / "
-                f"{data.get('newly_archived_pitfalls_count', 0)} archived | "
+                f"{data.get('newly_archived_pitfalls_count', 0)} archived{promoted_note} | "
                 f"handoff={data.get('handoff_path', '')}"
             )
             return {
@@ -1723,8 +1918,8 @@ class DevHandoffServer:
                 "title": "Run Dev Handoff Pipeline",
                 "description": (
                     "Lazy MCP runner for dev-handoff without terminal sandbox retries: "
-                    "prepare (writes .handoff/pending_brief.md & inlines brief when <=40k chars / <=14k tok), "
-                    "assemble (atomically persists .handoff/delta.json first, rolls 3-tier memory + pitfall TTL, renders HANDOFF.md), "
+                    "prepare (persists pending_brief.md & pending_meta.json, returns <=3KB slim inline context with inline_ready=true), "
+                    "assemble (atomically persists delta.json first, rolls 3-tier memory + pitfall TTL, renders HANDOFF.md, and optionally batch-upserts promote_pitfalls), "
                     "render, probe, search, env_profile, git_identity, "
                     "bootstrap (<=12KB new-project fingerprint + global/tag pitfalls), promote_pitfall, and list_pitfalls."
                 ),
@@ -1757,6 +1952,22 @@ class DevHandoffServer:
                             "description": "Structured delta.json object for assemble (atomically persisted to .handoff/delta.json before assembling).",
                         },
                         "delta_path": {"type": "string", "description": "Optional custom delta.json path for assemble."},
+                        "promote_pitfalls": {
+                            "type": "array",
+                            "description": "Optional batch of cross-project pitfalls to upsert into global PLUGIN_DATA/pitfalls.json during assemble.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "tags": {"type": "array", "items": {"type": "string"}},
+                                    "rule": {"type": "string"},
+                                    "why": {"type": "string"},
+                                    "severity": {"type": "string", "enum": ["critical", "high", "normal"]},
+                                    "source_project": {"type": "string"},
+                                },
+                                "required": ["id", "tags", "rule"],
+                            },
+                        },
                         "subaction": {"type": "string", "description": "Subaction for env_profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin) or git_identity (show|set|reset)."},
                         "id": {"type": "string", "description": "Entry ID for env_profile or kebab/snake-case pitfall ID for promote_pitfall."},
                         "category": {"type": "string", "description": "Category label for env_profile set."},
@@ -1772,8 +1983,6 @@ class DevHandoffServer:
                         "limit": {"type": "integer", "description": "Max results for search."},
                         "max_tokens": {"type": "integer", "description": "Optional token budget override."},
                         "host_env_budget": {"type": "integer", "description": "Optional Host Env budget override (default 500)."},
-                        "inline_max_chars": {"type": "integer", "description": "Inline brief char threshold for prepare (default 40000)."},
-                        "inline_max_tokens": {"type": "integer", "description": "Inline brief token threshold for prepare (default 14000)."},
                         "timeout_sec": {"type": "number", "description": "Subprocess timeout in seconds (default 45, max 180)."},
                         "dry_run": {"type": "boolean", "description": "Dry-run assemble without mutating state.json / HANDOFF.md."},
                         "tags": {"type": "array", "items": {"type": "string"}, "description": "Scene/stack tags for bootstrap, promote_pitfall, or list_pitfalls."},

@@ -408,7 +408,7 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertTrue(all(e["id"] != proxy_id for e in r7["result"]["structuredContent"]["entries"]))
 
     def test_dev_handoff_run_prepare_inline_fallback_delta_persist_and_timeout(self) -> None:
-        """Verify lazy MCP runner: inline brief & threshold fallback, delta.json persistence before assemble, subprocess timeout, and env_profile isolation."""
+        """Verify lazy MCP runner: <=3KB slim prepare payload (Cold-first trim), delta.json persistence + batch promote_pitfalls in assemble, subprocess timeout, and env_profile isolation."""
         transcript = self.root / "sample_transcript.jsonl"
         transcript.write_text(
             "\n".join([
@@ -418,7 +418,7 @@ class TestDevHandoffMCPServer(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # 1. prepare within inline threshold -> brief returned directly in content + structuredContent AND saved on disk
+        # 1. prepare returns strictly <= 3KB slim inline payload with inline_ready=True while persisting full files on disk
         prep_ok = self._rpc("tools/call", {
             "name": "dev_handoff_run",
             "arguments": {
@@ -429,27 +429,53 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         })
         self.assertFalse(prep_ok["result"].get("isError"))
         sc_prep = prep_ok["result"]["structuredContent"]
-        self.assertTrue(sc_prep["brief_inlined"])
-        self.assertIn("Pending Handoff Brief", sc_prep["pending_brief_markdown"])
-        self.assertIn("Pending Handoff Brief", prep_ok["result"]["content"][0]["text"])
+        prep_text = prep_ok["result"]["content"][0]["text"]
+        self.assertTrue(sc_prep["inline_ready"])
+        self.assertLessEqual(len(prep_text.encode("utf-8")), mcp_server.PREPARE_INLINE_MAX_BYTES)
+        self.assertLessEqual(sc_prep["slim_bytes"], 3072)
+        self.assertIn("inline_ready=true", prep_text)
+        self.assertIn("delta keys:", prep_text)
+        self.assertIn("promote_pitfalls", prep_text)
+        self.assertIn("Hot:", prep_text)
+        self.assertIn("Warm:", prep_text)
+        self.assertIn("Cold:", prep_text)
+        self.assertIn("Plan.current_task:", prep_text)
+        self.assertIn("Active Pitfalls", prep_text)
+        self.assertNotIn("pending_brief_markdown", sc_prep)
+        # Full pending_brief.md & pending_meta.json are still persisted on disk for assemble / offline fallback
         self.assertTrue(Path(sc_prep["brief_path"]).is_file())
+        self.assertTrue(Path(sc_prep["meta_path"]).is_file())
+        self.assertIn("Pending Handoff Brief", Path(sc_prep["brief_path"]).read_text(encoding="utf-8"))
 
-        # 2. prepare exceeding inline threshold -> brief NOT inlined, returns disk pointer & slice-read hint
-        prep_big = self._rpc("tools/call", {
-            "name": "dev_handoff_run",
-            "arguments": {
-                "action": "prepare",
-                "workspace": str(self.ws),
-                "transcript": str(transcript),
-                "inline_max_chars": 256,
-            },
-        })
-        self.assertFalse(prep_big["result"].get("isError"))
-        sc_big = prep_big["result"]["structuredContent"]
-        self.assertFalse(sc_big["brief_inlined"])
-        self.assertNotIn("pending_brief_markdown", sc_big)
-        self.assertGreater(sc_big["brief_chars"], 256)
-        self.assertIn("read_file", prep_big["result"]["content"][0]["text"])
+        # 2. prepare over 3KB budget -> trims Cold FIRST while preserving Warm / Hot / Plan intact
+        state_path = rolling_engine.handoff_dir(self.ws) / rolling_engine.STATE_FILE_NAME
+        orig_state = json.loads(state_path.read_text(encoding="utf-8"))
+        bloated_state = json.loads(json.dumps(orig_state))
+        bloated_state["memory"]["cold"] = "OLD_COLD_MARKER " + ("历史早期里程碑记录。" * 260)
+        bloated_state["memory"]["warm"] = "KEEP_WARM_EXACT_TOKEN"
+        bloated_state["memory"]["hot"] = "KEEP_HOT_EXACT_TOKEN"
+        bloated_state["plan"]["current_task"] = "KEEP_PLAN_TASK_EXACT"
+        state_path.write_text(json.dumps(bloated_state, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            prep_trim = self._rpc("tools/call", {
+                "name": "dev_handoff_run",
+                "arguments": {
+                    "action": "prepare",
+                    "workspace": str(self.ws),
+                    "transcript": str(transcript),
+                },
+            })
+            self.assertFalse(prep_trim["result"].get("isError"))
+            trim_text = prep_trim["result"]["content"][0]["text"]
+            sc_trim = prep_trim["result"]["structuredContent"]
+            self.assertTrue(sc_trim["inline_ready"])
+            self.assertLessEqual(len(trim_text.encode("utf-8")), 3072)
+            self.assertIn("cold", sc_trim["trimmed"])
+            self.assertIn("KEEP_WARM_EXACT_TOKEN", trim_text)
+            self.assertIn("KEEP_HOT_EXACT_TOKEN", trim_text)
+            self.assertIn("KEEP_PLAN_TASK_EXACT", trim_text)
+        finally:
+            state_path.write_text(json.dumps(orig_state, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # 3. assemble with schema-invalid delta -> delta.json is STILL persisted on disk for audit/retry before failing cleanly
         bad_asm = self._rpc("tools/call", {
@@ -465,7 +491,7 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertTrue(delta_file.is_file())
         self.assertTrue(bad_asm["result"]["structuredContent"]["delta_persisted"])
 
-        # 4. assemble with valid delta -> atomically persists delta.json first, rolls R2 -> R3, renders HANDOFF.md
+        # 4. assemble with valid delta + batch promote_pitfalls (2 valid + 1 invalid for partial-error resilience)
         valid_delta = {
             "round_hot": "完成 app.py 返回值修正并验证 dev_handoff_run MCP 快速链路。",
             "promoted_warm": "R2: Implemented core API.",
@@ -484,14 +510,46 @@ class TestDevHandoffMCPServer(unittest.TestCase):
                 "action": "assemble",
                 "workspace": str(self.ws),
                 "delta": valid_delta,
+                "promote_pitfalls": [
+                    {
+                        "id": "batch-fast-path-1",
+                        "tags": ["antigravity-mcp"],
+                        "severity": "high",
+                        "rule": "prepare 载荷严格 <= 3KB，避免宿主截断落盘 output.txt。",
+                        "why": "消除活会话多余的回读轮次。",
+                    },
+                    {
+                        "id": "atomic-write",
+                        "tags": ["global"],
+                        "severity": "critical",
+                        "rule": "所有持久化 JSON/状态文件必须使用 tmp + flush + fsync + os.replace 原子写入（批量更新验证）。",
+                    },
+                    {
+                        "id": "bad id with spaces!",
+                        "tags": ["global"],
+                        "rule": "非法 ID 应触发 warning 但不阻塞合法条目落盘。",
+                    },
+                ],
             },
         })
         self.assertFalse(asm_ok["result"].get("isError"))
+        asm_text = asm_ok["result"]["content"][0]["text"]
         sc_asm = asm_ok["result"]["structuredContent"]
         self.assertTrue(sc_asm["delta_persisted"])
         self.assertEqual(sc_asm["current_round"], 3)
         self.assertLessEqual(sc_asm["core_tokens_est"], 4000)
         self.assertLessEqual(sc_asm["host_env_tokens_est"], 500)
+        self.assertIn("promoted=2", asm_text)
+        self.assertIn("warnings=1", asm_text)
+        prom_info = sc_asm["promoted_pitfalls"]
+        self.assertEqual(prom_info["attempted"], 3)
+        self.assertEqual(prom_info["succeeded"], 2)
+        self.assertEqual(prom_info["created"], ["batch-fast-path-1"])
+        self.assertEqual(prom_info["updated"], ["atomic-write"])
+        self.assertEqual(len(prom_info["warnings"]), 1)
+        self.assertEqual(Path(prom_info["pitfalls_path"]).parent.resolve(), self.data_dir.resolve())
+        persisted_pitfalls = json.loads(Path(prom_info["pitfalls_path"]).read_text(encoding="utf-8"))["items"]
+        self.assertTrue(any(it["id"] == "batch-fast-path-1" for it in persisted_pitfalls))
         self.assertEqual(json.loads(delta_file.read_text(encoding="utf-8"))["round_hot"], valid_delta["round_hot"])
         handoff_txt = (rolling_engine.handoff_dir(self.ws) / "HANDOFF.md").read_text(encoding="utf-8")
         self.assertIn("dev_handoff_run MCP 快速链路", handoff_txt)
