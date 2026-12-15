@@ -29,11 +29,11 @@ if __package__ in (None, ""):
     if _PLUGIN_ROOT not in sys.path:
         sys.path.insert(0, _PLUGIN_ROOT)
     from cli import __version__
-    from cli import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, rolling_engine
+    from cli import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, pitfalls_store, rolling_engine
     from cli.token_utils import ensure_git_exclude, normalize_rel_path
 else:
     from . import __version__
-    from . import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, rolling_engine
+    from . import chat_dehydrator, env_probe, env_profile, handoff_builder, pitfall_manager, pitfalls_store, rolling_engine
     from .token_utils import ensure_git_exclude, normalize_rel_path
 
 
@@ -231,6 +231,45 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "active_pitfalls_count": len(active_pitfalls),
         "sleeping_pitfalls_count": sleeping_cnt,
     })
+    return 0
+
+
+def _cmd_bootstrap(args: argparse.Namespace) -> int:
+    try:
+        res = pitfalls_store.generate_bootstrap(
+            tags=args.tags,
+            workspace=args.workspace,
+            max_items=args.max_items,
+            write_file=bool(args.write_file),
+            project_brief=args.project_brief or "",
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    _emit(res)
+    return 0
+
+
+def _cmd_promote_pitfall(args: argparse.Namespace) -> int:
+    try:
+        res = pitfalls_store.promote_pitfall(
+            pitfall_id=args.pitfall_id,
+            tags=args.tags,
+            rule=args.rule,
+            why=args.why or "",
+            severity=args.severity,
+            source_project=args.source_project or "",
+        )
+    except ValueError as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
+    _emit(res)
+    return 0
+
+
+def _cmd_list_pitfalls(args: argparse.Namespace) -> int:
+    res = pitfalls_store.list_pitfalls(tags=args.tags)
+    _emit(res)
     return 0
 
 
@@ -734,6 +773,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_gid.add_argument("--email", type=str, default=None, help="Repo-local git user.email for 'set'.")
     p_gid.add_argument("--render", action="store_true", help="Immediately re-render <workspace>/.handoff/HANDOFF.md if state.json exists.")
     p_gid.set_defaults(func=_cmd_git_identity)
+
+    # bootstrap (cross-project new project bootstrap pack)
+    p_boot = sub.add_parser("bootstrap", help="Generate <=12KB Project Bootstrap Pack (host fingerprint + global & tag-matched pitfalls).")
+    p_boot.add_argument("--workspace", type=Path, default=None, help="Optional target workspace root.")
+    p_boot.add_argument("--tags", nargs="*", default=[], help="Scene/stack tags (e.g. antigravity-mcp mcp-app-ui).")
+    p_boot.add_argument("--max-items", type=int, default=pitfalls_store.DEFAULT_MAX_ITEMS, help="Maximum pitfall items to include (default 15).")
+    p_boot.add_argument("--project-brief", type=str, default="", help="Optional one-line project goal included at the top of the bootstrap pack.")
+    p_boot.add_argument("--write-file", action="store_true", help="Write <workspace>/.antigravity/bootstrap.md and exclude it in .git/info/exclude.")
+    p_boot.set_defaults(func=_cmd_bootstrap)
+
+    # promote-pitfall (upsert rule into global PLUGIN_DATA/pitfalls.json)
+    p_prom = sub.add_parser("promote-pitfall", help="Create or update a cross-project pitfall in PLUGIN_DATA/pitfalls.json.")
+    p_prom.add_argument("--id", dest="pitfall_id", type=str, required=True, help="Kebab/snake-case unique pitfall ID.")
+    p_prom.add_argument("--tags", nargs="+", required=True, help="At least one tag (e.g. antigravity-mcp python-stdlib).")
+    p_prom.add_argument("--rule", type=str, required=True, help="Concise actionable single-sentence rule.")
+    p_prom.add_argument("--why", type=str, default="", help="Optional brief root cause.")
+    p_prom.add_argument("--severity", choices=pitfalls_store.VALID_SEVERITIES, default="high", help="Severity level (default high).")
+    p_prom.add_argument("--source-project", type=str, default="", help="Optional source project name.")
+    p_prom.set_defaults(func=_cmd_promote_pitfall)
+
+    # list-pitfalls (inspect global PLUGIN_DATA/pitfalls.json)
+    p_lp = sub.add_parser("list-pitfalls", help="List cross-project pitfalls in PLUGIN_DATA/pitfalls.json.")
+    p_lp.add_argument("--tags", nargs="*", default=[], help="Optional tag filter.")
+    p_lp.set_defaults(func=_cmd_list_pitfalls)
 
     # pitfall
     p_pit = sub.add_parser("pitfall", help="Inspect or manage pitfalls in .handoff/state.json.")

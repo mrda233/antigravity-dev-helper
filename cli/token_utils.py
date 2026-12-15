@@ -134,9 +134,11 @@ def ensure_git_exclude(workspace_root: Path, entry: str = ".handoff/") -> bool:
 
 
 def atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text to disk using temp file + os.replace."""
+    """Atomically write UTF-8 text to disk using temp file + flush + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)

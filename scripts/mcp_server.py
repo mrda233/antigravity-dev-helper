@@ -39,6 +39,7 @@ from cli import (  # noqa: E402
     env_profile,
     handoff_builder,
     pitfall_manager,
+    pitfalls_store,
     rolling_engine,
     token_utils,
 )
@@ -1129,6 +1130,118 @@ class DevHandoffServer:
             "structuredContent": payload,
         }
 
+    def _run_app_bootstrap(self, args: Dict[str, Any], *, write_file: bool) -> Dict[str, Any]:
+        raw_ws = str(
+            args.get("workspace") if args.get("workspace") is not None else (args.get("workspace_dir") or "")
+        ).strip()
+        if write_file and not raw_ws:
+            return {"isError": True, "content": [{"type": "text", "text": "写入 bootstrap.md 必须先填写有效的项目目录路径。"}]}
+
+        cli_args = ["bootstrap"]
+        if raw_ws:
+            cand = Path(raw_ws).expanduser()
+            if not cand.is_dir():
+                return {"isError": True, "content": [{"type": "text", "text": f"项目目录不存在：{raw_ws}"}]}
+            ws_res = cand.resolve()
+            self._record_workspace(ws_res)
+            cli_args.extend(["--workspace", str(ws_res)])
+
+        raw_tags = args.get("tags")
+        clean_tags = pitfalls_store.normalize_tags([raw_tags] if isinstance(raw_tags, str) else raw_tags)
+        if clean_tags:
+            cli_args.append("--tags")
+            cli_args.extend(clean_tags)
+        if args.get("max_items") is not None:
+            cli_args.extend(["--max-items", str(int(args["max_items"]))])
+        if args.get("project_brief"):
+            cli_args.append(f"--project-brief={str(args['project_brief'])}")
+        if write_file:
+            cli_args.append("--write-file")
+
+        ok, data = self._run_cli_subprocess(cli_args, timeout_sec=DEFAULT_CLI_TIMEOUT_SEC)
+        if not ok:
+            return {
+                "isError": True,
+                "content": [{"type": "text", "text": str(data.get("error") or "生成启动包失败")}],
+                "structuredContent": data,
+            }
+
+        summary = (
+            f"已写入 {data['written_path']}"
+            if write_file and data.get("written_path")
+            else f"bootstrap: {data.get('matched_count', 0)} items, {data.get('byte_size', 0)} bytes"
+        )
+        return {
+            "content": [{"type": "text", "text": summary}],
+            "structuredContent": data,
+        }
+
+    def tool_app_bootstrap_preview(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self._run_app_bootstrap(args, write_file=False)
+
+    def tool_app_bootstrap_write(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return self._run_app_bootstrap(args, write_file=True)
+
+    def tool_app_pitfalls_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        raw_tags = args.get("tags")
+        res = pitfalls_store.list_pitfalls(
+            tags=[raw_tags] if isinstance(raw_tags, str) else raw_tags,
+            data_dir=self.data_dir,
+        )
+        return {
+            "content": [{"type": "text", "text": f"pitfalls: {res['total_pitfalls']} total"}],
+            "structuredContent": res,
+        }
+
+    def tool_app_pitfalls_upsert(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        pid = str(args.get("id") or "").strip()
+        rule = str(args.get("rule") or "").strip()
+        raw_tags = args.get("tags")
+        tags = [raw_tags] if isinstance(raw_tags, str) else raw_tags
+        try:
+            op_res = pitfalls_store.promote_pitfall(
+                pitfall_id=pid,
+                tags=tags or [],
+                rule=rule,
+                why=str(args.get("why") or ""),
+                severity=str(args.get("severity") or "high"),
+                source_project=str(args.get("source_project") or ""),
+                data_dir=self.data_dir,
+            )
+        except ValueError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        listed = pitfalls_store.list_pitfalls(data_dir=self.data_dir)
+        payload = {
+            **op_res,
+            "items": listed["items"],
+            "available_tags": listed["available_tags"],
+            "notice": f"已{'更新' if op_res['operation'] == 'updated' else '新增'}踩坑条目「{pid}」",
+        }
+        return {
+            "content": [{"type": "text", "text": payload["notice"]}],
+            "structuredContent": payload,
+        }
+
+    def tool_app_pitfalls_delete(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        pid = str(args.get("id") or "").strip()
+        try:
+            del_res = pitfalls_store.delete_pitfall(self.data_dir, pid)
+        except ValueError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        if not del_res.get("deleted"):
+            return {"isError": True, "content": [{"type": "text", "text": f"未找到踩坑条目：{pid}"}]}
+        listed = pitfalls_store.list_pitfalls(data_dir=self.data_dir)
+        payload = {
+            **del_res,
+            "items": listed["items"],
+            "available_tags": listed["available_tags"],
+            "notice": f"已删除踩坑条目「{pid}」",
+        }
+        return {
+            "content": [{"type": "text", "text": payload["notice"]}],
+            "structuredContent": payload,
+        }
+
     def _run_cli_subprocess(
         self,
         cli_args: List[str],
@@ -1198,13 +1311,16 @@ class DevHandoffServer:
     def tool_dev_handoff_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """
         Single lazy-loaded main-chat MCP tool for zero-sandbox, zero-approval handoff execution:
-          - prepare      : Probe + dehydrate -> writes .handoff/pending_brief.md & inlines brief when within threshold
-          - assemble     : Atomically persists .handoff/delta.json first, then rolls state & renders HANDOFF.md
-          - render       : Re-render HANDOFF.md from existing state.json + live probe
-          - probe        : Run deterministic workspace/Git/stack/host_env probe
-          - search       : Search local Antigravity conversations by title keyword
-          - env_profile  : Manage user-level persistent Host Env profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin)
-          - git_identity : Inspect/set/reset repo-local Git commit identity override (show|set|reset)
+          - prepare         : Probe + dehydrate -> writes .handoff/pending_brief.md & inlines brief when within threshold
+          - assemble        : Atomically persists .handoff/delta.json first, then rolls state & renders HANDOFF.md
+          - render          : Re-render HANDOFF.md from existing state.json + live probe
+          - probe           : Run deterministic workspace/Git/stack/host_env probe
+          - search          : Search local Antigravity conversations by title keyword
+          - env_profile     : Manage user-level persistent Host Env profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin)
+          - git_identity    : Inspect/set/reset repo-local Git commit identity override (show|set|reset)
+          - bootstrap       : Generate <=12KB Project Bootstrap Pack (host fingerprint + global & tag-matched pitfalls)
+          - promote_pitfall : Upsert a cross-project pitfall into PLUGIN_DATA/pitfalls.json
+          - list_pitfalls   : List cross-project pitfalls from PLUGIN_DATA/pitfalls.json
         """
         action = str(args.get("action") or "").strip().lower()
         try:
@@ -1473,9 +1589,108 @@ class DevHandoffServer:
                 return {"isError": True, "content": [{"type": "text", "text": str(data.get("error") or "git_identity failed")}], "structuredContent": data}
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}], "structuredContent": data}
 
+        if action == "bootstrap":
+            # Keep Schema concise on `workspace`, while accepting `workspace_dir` alias internally
+            raw_ws = str(
+                args.get("workspace") if args.get("workspace") is not None else (args.get("workspace_dir") or "")
+            ).strip()
+            cli_args = ["bootstrap"]
+            if raw_ws:
+                cand = Path(raw_ws).expanduser()
+                if not cand.is_dir():
+                    return {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"Workspace directory does not exist: {raw_ws}"}],
+                    }
+                ws_res = cand.resolve()
+                self._record_workspace(ws_res)
+                cli_args.extend(["--workspace", str(ws_res)])
+
+            raw_tags = args.get("tags")
+            clean_tags = pitfalls_store.normalize_tags([raw_tags] if isinstance(raw_tags, str) else raw_tags)
+            if clean_tags:
+                cli_args.append("--tags")
+                cli_args.extend(clean_tags)
+            if args.get("max_items") is not None:
+                cli_args.extend(["--max-items", str(int(args["max_items"]))])
+            if args.get("write_file"):
+                cli_args.append("--write-file")
+
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": str(data.get("error") or "bootstrap failed")}],
+                    "structuredContent": data,
+                }
+            pack_md = str(data.get("bootstrap_markdown") or "")
+            if data.get("written_path"):
+                text_out = f"[bootstrap written: {data['written_path']}]\n\n{pack_md}"
+            else:
+                text_out = pack_md
+            return {
+                "content": [{"type": "text", "text": text_out}],
+                "structuredContent": data,
+            }
+
+        if action == "promote_pitfall":
+            pid = str(args.get("id") or "").strip()
+            rule = str(args.get("rule") or "").strip()
+            raw_tags = args.get("tags")
+            clean_tags = pitfalls_store.normalize_tags([raw_tags] if isinstance(raw_tags, str) else raw_tags)
+            if not pid or not rule or not clean_tags:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "action='promote_pitfall' requires non-empty 'id', 'tags', and 'rule'."}],
+                }
+            cli_args = [
+                "promote-pitfall",
+                f"--id={pid}",
+                f"--rule={rule}",
+                "--tags",
+                *clean_tags,
+            ]
+            if args.get("why") is not None:
+                cli_args.append(f"--why={str(args['why'])}")
+            if args.get("severity") is not None:
+                cli_args.append(f"--severity={str(args['severity']).strip().lower()}")
+            if args.get("source_project") is not None:
+                cli_args.append(f"--source-project={str(args['source_project'])}")
+
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": str(data.get("error") or "promote_pitfall failed")}],
+                    "structuredContent": data,
+                }
+            return {
+                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "structuredContent": data,
+            }
+
+        if action == "list_pitfalls":
+            cli_args = ["list-pitfalls"]
+            raw_tags = args.get("tags")
+            clean_tags = pitfalls_store.normalize_tags([raw_tags] if isinstance(raw_tags, str) else raw_tags)
+            if clean_tags:
+                cli_args.append("--tags")
+                cli_args.extend(clean_tags)
+            ok, data = self._run_cli_subprocess(cli_args, timeout_sec=timeout_sec)
+            if not ok:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": str(data.get("error") or "list_pitfalls failed")}],
+                    "structuredContent": data,
+                }
+            return {
+                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
+                "structuredContent": data,
+            }
+
         return {
             "isError": True,
-            "content": [{"type": "text", "text": f"Unsupported action '{action}'. Expected one of: prepare, assemble, render, probe, search, env_profile, git_identity."}],
+            "content": [{"type": "text", "text": f"Unsupported action '{action}'. Expected one of: prepare, assemble, render, probe, search, env_profile, git_identity, bootstrap, promote_pitfall, list_pitfalls."}],
         }
 
     # ---- JSON-RPC 2.0 Dispatcher ----
@@ -1510,14 +1725,26 @@ class DevHandoffServer:
                     "Lazy MCP runner for dev-handoff without terminal sandbox retries: "
                     "prepare (writes .handoff/pending_brief.md & inlines brief when <=40k chars / <=14k tok), "
                     "assemble (atomically persists .handoff/delta.json first, rolls 3-tier memory + pitfall TTL, renders HANDOFF.md), "
-                    "render, probe, search, env_profile, and git_identity."
+                    "render, probe, search, env_profile, git_identity, "
+                    "bootstrap (<=12KB new-project fingerprint + global/tag pitfalls), promote_pitfall, and list_pitfalls."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["prepare", "assemble", "render", "probe", "search", "env_profile", "git_identity"],
+                            "enum": [
+                                "prepare",
+                                "assemble",
+                                "render",
+                                "probe",
+                                "search",
+                                "env_profile",
+                                "git_identity",
+                                "bootstrap",
+                                "promote_pitfall",
+                                "list_pitfalls",
+                            ],
                             "description": "Pipeline action to execute.",
                         },
                         "workspace": {"type": "string", "description": "Target workspace root path."},
@@ -1531,7 +1758,7 @@ class DevHandoffServer:
                         },
                         "delta_path": {"type": "string", "description": "Optional custom delta.json path for assemble."},
                         "subaction": {"type": "string", "description": "Subaction for env_profile (show|init|set|set-git-identity|remove|enable|disable|pin|unpin) or git_identity (show|set|reset)."},
-                        "id": {"type": "string", "description": "Entry ID for env_profile."},
+                        "id": {"type": "string", "description": "Entry ID for env_profile or kebab/snake-case pitfall ID for promote_pitfall."},
                         "category": {"type": "string", "description": "Category label for env_profile set."},
                         "value": {"type": "string", "description": "Environment description for env_profile set."},
                         "scope": {"type": "string", "description": "Scope for env_profile set ('always' or 'stack:java', etc.)."},
@@ -1549,6 +1776,13 @@ class DevHandoffServer:
                         "inline_max_tokens": {"type": "integer", "description": "Inline brief token threshold for prepare (default 14000)."},
                         "timeout_sec": {"type": "number", "description": "Subprocess timeout in seconds (default 45, max 180)."},
                         "dry_run": {"type": "boolean", "description": "Dry-run assemble without mutating state.json / HANDOFF.md."},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description": "Scene/stack tags for bootstrap, promote_pitfall, or list_pitfalls."},
+                        "max_items": {"type": "integer", "description": "Max pitfall items for bootstrap (default 15)."},
+                        "write_file": {"type": "boolean", "description": "Write <workspace>/.antigravity/bootstrap.md during bootstrap."},
+                        "rule": {"type": "string", "description": "Actionable single-sentence rule for promote_pitfall."},
+                        "why": {"type": "string", "description": "Brief root cause for promote_pitfall."},
+                        "severity": {"type": "string", "enum": ["critical", "high", "normal"], "description": "Severity for promote_pitfall (default high)."},
+                        "source_project": {"type": "string", "description": "Source project name for promote_pitfall."},
                     },
                     "required": ["action"],
                 },
@@ -1731,6 +1965,80 @@ class DevHandoffServer:
                 },
                 "_meta": app_only,
             },
+            {
+                "name": "app_bootstrap_preview",
+                "title": "Preview Project Bootstrap Pack",
+                "description": "Internal app tool: generate <=12KB Project Bootstrap Pack preview from live host fingerprint and global/tag-matched pitfalls.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "workspace": {"type": "string"},
+                        "project_brief": {"type": "string"},
+                        "max_items": {"type": "integer"},
+                    },
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "app_bootstrap_write",
+                "title": "Write Project Bootstrap Pack",
+                "description": "Internal app tool: atomically write <workspace>/.antigravity/bootstrap.md and exclude it in .git/info/exclude.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "workspace": {"type": "string"},
+                        "project_brief": {"type": "string"},
+                        "max_items": {"type": "integer"},
+                    },
+                    "required": ["workspace"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "app_pitfalls_list",
+                "title": "List Global Pitfalls",
+                "description": "Internal app tool: list all cross-project pitfalls and deduplicated tags from PLUGIN_DATA/pitfalls.json.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "app_pitfalls_upsert",
+                "title": "Upsert Global Pitfall",
+                "description": "Internal app tool: create or update a pitfall in PLUGIN_DATA/pitfalls.json.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "severity": {"type": "string", "enum": ["critical", "high", "normal"]},
+                        "rule": {"type": "string"},
+                        "why": {"type": "string"},
+                        "source_project": {"type": "string"},
+                    },
+                    "required": ["id", "tags", "rule"],
+                },
+                "_meta": app_only,
+            },
+            {
+                "name": "app_pitfalls_delete",
+                "title": "Delete Global Pitfall",
+                "description": "Internal app tool: delete a pitfall by ID from PLUGIN_DATA/pitfalls.json.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                    },
+                    "required": ["id"],
+                },
+                "_meta": app_only,
+            },
         ]
 
     def process_message(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1819,6 +2127,11 @@ class DevHandoffServer:
                 "get_host_env": self.tool_get_host_env,
                 "mutate_host_env": self.tool_mutate_host_env,
                 "mutate_repo_git_identity": self.tool_mutate_repo_git_identity,
+                "app_bootstrap_preview": self.tool_app_bootstrap_preview,
+                "app_bootstrap_write": self.tool_app_bootstrap_write,
+                "app_pitfalls_list": self.tool_app_pitfalls_list,
+                "app_pitfalls_upsert": self.tool_app_pitfalls_upsert,
+                "app_pitfalls_delete": self.tool_app_pitfalls_delete,
             }
             handler = dispatch.get(name)
             if not handler:

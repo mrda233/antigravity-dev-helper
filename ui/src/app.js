@@ -23,6 +23,14 @@ let pendingReset = false;
 let openedArchive = { filename: "", content: "" };
 let hostEnvState = null;
 let pendingEnvDeleteId = null;
+let bootstrapSelectedTags = new Set(["global"]);
+let bootstrapAvailableTags = ["global"];
+let bootstrapPreviewState = null;
+let bootstrapRefreshTimer = null;
+let bootstrapCopyResetTimer = null;
+let pitfallsModalItems = [];
+let pitfallsModalTags = ["global"];
+let pendingPfmDeleteId = null;
 
 function showToast(msg, duration = 2600) {
   const el = $("toast");
@@ -851,9 +859,13 @@ async function tryBrowserClipboard(text) {
   try {
     const ta = document.createElement("textarea");
     ta.value = text;
+    ta.setAttribute("readonly", "");
     ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
     ta.style.opacity = "0";
     document.body.appendChild(ta);
+    ta.focus();
     ta.select();
     const ok = document.execCommand("copy");
     ta.remove();
@@ -1167,6 +1179,416 @@ async function handleEnvEntryFormSubmit(e) {
   $("env-entry-form").classList.remove("open");
 }
 
+// =========================================================================
+// New Project Bootstrap Card & Global Pitfalls Manager Modal
+// =========================================================================
+
+function getSelectedBootstrapTags() {
+  const out = [];
+  for (const t of bootstrapSelectedTags) {
+    if (t && t !== "global") out.push(t);
+  }
+  return out;
+}
+
+function renderBootstrapTags() {
+  const bar = $("boot-tags-bar");
+  if (!bar) return;
+  bar.innerHTML = "";
+
+  const lockChip = document.createElement("button");
+  lockChip.type = "button";
+  lockChip.className = "boot-chip locked";
+  lockChip.disabled = true;
+  lockChip.title = "global 红线规则默认始终包含";
+  lockChip.textContent = "🔒 global";
+  bar.appendChild(lockChip);
+
+  const rest = (bootstrapAvailableTags || []).filter((t) => t && t !== "global");
+  for (const tag of rest) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const active = bootstrapSelectedTags.has(tag);
+    btn.className = `boot-chip${active ? " selected" : ""}`;
+    btn.textContent = `${active ? "✓ " : ""}${tag}`;
+    btn.addEventListener("click", () => {
+      if (bootstrapSelectedTags.has(tag)) {
+        bootstrapSelectedTags.delete(tag);
+      } else {
+        bootstrapSelectedTags.add(tag);
+      }
+      renderBootstrapTags();
+      refreshBootstrapPreview();
+    });
+    bar.appendChild(btn);
+  }
+}
+
+function renderBootstrapCardState(data) {
+  if (!data) return;
+  bootstrapPreviewState = data;
+  if (Array.isArray(data.available_tags) && data.available_tags.length) {
+    bootstrapAvailableTags = data.available_tags;
+    for (const t of Array.from(bootstrapSelectedTags)) {
+      if (t !== "global" && !bootstrapAvailableTags.includes(t)) {
+        bootstrapSelectedTags.delete(t);
+      }
+    }
+  }
+  renderBootstrapTags();
+
+  const count = Number(data.matched_count ?? data.included_count ?? 0);
+  const bytes = Number(data.byte_size ?? data.bytes_len ?? 0);
+  const kb = (bytes / 1024).toFixed(1);
+  const pill = $("boot-stats-pill");
+  pill.textContent = `${count} 条 · ${kb} KB${data.truncated ? " · 已裁剪" : ""}`;
+  pill.className = "pill" + (data.byte_truncated ? " pill-warn" : "");
+
+  const md = (data.text || data.bootstrap_markdown || "").trim();
+  $("boot-preview-pre").textContent = md || "（暂无启动包内容）";
+  $("boot-preview-summary").textContent = `展开启动包 Markdown 预览（${count} 条 · ${kb} KB）`;
+
+  const wsVal = $("boot-ws-input").value.trim();
+  $("btn-boot-write").disabled = !wsVal;
+}
+
+async function refreshBootstrapPreview() {
+  const ws = ($("boot-ws-input") && $("boot-ws-input").value.trim()) || "";
+  const brief = ($("boot-brief-input") && $("boot-brief-input").value.trim()) || "";
+  try {
+    const res = await callTool("app_bootstrap_preview", {
+      tags: getSelectedBootstrapTags(),
+      workspace: ws || undefined,
+      project_brief: brief || undefined,
+      max_items: 15,
+    });
+    if (res && res.structuredContent) {
+      renderBootstrapCardState(res.structuredContent);
+    }
+  } catch (err) {
+    showToast(err.message || "刷新启动包失败");
+  }
+}
+
+function scheduleBootstrapPreview() {
+  const wsVal = $("boot-ws-input").value.trim();
+  $("btn-boot-write").disabled = !wsVal;
+  if (bootstrapRefreshTimer) clearTimeout(bootstrapRefreshTimer);
+  bootstrapRefreshTimer = setTimeout(() => {
+    refreshBootstrapPreview();
+  }, 260);
+}
+
+function buildWrappedBootstrapText() {
+  const body = ((bootstrapPreviewState && (bootstrapPreviewState.text || bootstrapPreviewState.bootstrap_markdown)) || "").trim();
+  if (!body) return "";
+  const brief = ($("boot-brief-input") && $("boot-brief-input").value.trim()) || "";
+  const parts = [
+    "以下是本次新项目的本机环境指纹与历史避坑红线，请先确认并在后续开发中严格遵守：",
+    "",
+    body,
+  ];
+  if (brief) {
+    parts.push("", `本次项目目标：${brief}`);
+  }
+  return parts.join("\n");
+}
+
+async function handleCopyBootstrapPack() {
+  if (!bootstrapPreviewState) {
+    await refreshBootstrapPreview();
+  }
+  const wrapped = buildWrappedBootstrapText();
+  if (!wrapped) {
+    showToast("暂无可复制的启动包内容");
+    return;
+  }
+
+  let copied = await tryBrowserClipboard(wrapped);
+  if (!copied) {
+    try {
+      const res = await callTool("copy_handoff", { text: wrapped });
+      copied = !!(res && res.structuredContent && res.structuredContent.copied);
+    } catch {}
+  }
+  if (!copied) {
+    openCopyModal(wrapped);
+    return;
+  }
+
+  const btn = $("btn-boot-copy");
+  btn.textContent = "✓ 已复制";
+  if (bootstrapCopyResetTimer) clearTimeout(bootstrapCopyResetTimer);
+  bootstrapCopyResetTimer = setTimeout(() => {
+    btn.textContent = "复制启动包（丢进新对话）";
+  }, 2000);
+  showToast(`已复制新项目启动包（~${estimateTokens(wrapped).toLocaleString()} tok），粘贴到新对话即可开工`);
+}
+
+async function handleWriteBootstrapFile() {
+  const ws = $("boot-ws-input").value.trim();
+  const brief = $("boot-brief-input").value.trim();
+  if (!ws) {
+    showToast("请先填写新项目目录路径");
+    $("boot-ws-input").focus();
+    return;
+  }
+  const btn = $("btn-boot-write");
+  btn.disabled = true;
+  try {
+    const res = await callTool("app_bootstrap_write", {
+      tags: getSelectedBootstrapTags(),
+      workspace: ws,
+      project_brief: brief || undefined,
+      max_items: 15,
+    });
+    const sc = res && res.structuredContent;
+    if (sc) {
+      renderBootstrapCardState(sc);
+      showToast(`已写入 ${sc.written_path || ".antigravity/bootstrap.md"}`);
+    }
+  } catch (err) {
+    showToast(err.message || "写入 bootstrap.md 失败");
+  } finally {
+    btn.disabled = !$("boot-ws-input").value.trim();
+  }
+}
+
+function parseTagInputString(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const part of String(raw || "").split(/[,，\s]+/)) {
+    const t = part.trim().toLowerCase();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+function renderPfmTagPresets() {
+  const wrap = $("pfm-tag-presets");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  const defaults = ["global", "antigravity-mcp", "mcp-app-ui", "llm-cache", "python-stdlib"];
+  const all = Array.from(new Set([...defaults, ...(pitfallsModalTags || [])]));
+  for (const tag of all) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pfm-preset-btn";
+    btn.textContent = `+ ${tag}`;
+    btn.addEventListener("click", () => {
+      const cur = parseTagInputString($("pfm-tags-input").value);
+      if (cur.includes(tag)) {
+        const next = cur.filter((x) => x !== tag);
+        $("pfm-tags-input").value = next.join(", ");
+      } else {
+        cur.push(tag);
+        $("pfm-tags-input").value = cur.join(", ");
+      }
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function resetPfmForm() {
+  $("pfm-edit-mode").value = "create";
+  $("pfm-id-input").value = "";
+  $("pfm-id-input").readOnly = false;
+  $("pfm-sev-select").value = "high";
+  $("pfm-tags-input").value = "";
+  $("pfm-rule-input").value = "";
+  $("pfm-why-input").value = "";
+  $("pfm-source-input").value = "";
+  $("btn-pfm-submit").textContent = "保存条目";
+  renderPfmTagPresets();
+}
+
+function openPfmFormForEdit(item) {
+  $("pfm-edit-mode").value = "edit";
+  $("pfm-id-input").value = item.id || "";
+  $("pfm-id-input").readOnly = true;
+  $("pfm-sev-select").value = item.severity || "high";
+  $("pfm-tags-input").value = (item.tags || []).join(", ");
+  $("pfm-rule-input").value = item.rule || "";
+  $("pfm-why-input").value = item.why || "";
+  $("pfm-source-input").value = item.source_project || "";
+  $("btn-pfm-submit").textContent = "更新条目";
+  renderPfmTagPresets();
+  $("pfm-form").classList.add("open");
+  $("pfm-rule-input").focus();
+}
+
+function renderPitfallsModal(data) {
+  if (data) {
+    pitfallsModalItems = Array.isArray(data.items) ? data.items : [];
+    pitfallsModalTags = Array.isArray(data.available_tags) ? data.available_tags : ["global"];
+  }
+
+  $("pfm-count-pill").textContent = `${pitfallsModalItems.length} 条`;
+
+  const filterEl = $("pfm-tag-filter");
+  const prevFilter = filterEl.value;
+  filterEl.innerHTML = '<option value="">全部标签</option>';
+  for (const t of pitfallsModalTags) {
+    const opt = document.createElement("option");
+    opt.value = t;
+    opt.textContent = t;
+    filterEl.appendChild(opt);
+  }
+  filterEl.value = pitfallsModalTags.includes(prevFilter) ? prevFilter : "";
+
+  const activeFilter = filterEl.value;
+  const shown = activeFilter
+    ? pitfallsModalItems.filter((it) => (it.tags || []).includes(activeFilter))
+    : pitfallsModalItems;
+
+  const listEl = $("pfm-list");
+  listEl.innerHTML = "";
+  if (!shown.length) {
+    listEl.innerHTML = `
+      <div class="empty-state" style="padding:14px 10px;">
+        <strong>暂无匹配踩坑条目</strong>
+        <div>点击上方「+ 新增条目」记录一条可跨项目复用的经验铁律。</div>
+      </div>
+    `;
+    renderPfmTagPresets();
+    return;
+  }
+
+  for (const it of shown) {
+    const sev = (it.severity || "normal").toLowerCase();
+    const card = document.createElement("div");
+    card.className = "env-card";
+
+    const tagBadges = (it.tags || [])
+      .map((t) => `<span class="pf-tag${t === "global" ? " pf-tag-global" : ""}">${escapeHtml(t)}</span>`)
+      .join("");
+    const isConfirmDel = pendingPfmDeleteId === it.id;
+
+    card.innerHTML = `
+      <div class="pf-head">
+        <span class="sev-badge sev-${escapeHtml(sev)}">${escapeHtml(sev.toUpperCase())}</span>
+        <span class="pf-id">${escapeHtml(it.id)}</span>
+        ${tagBadges}
+      </div>
+      <div class="pf-rule">${escapeHtml(it.rule)}</div>
+      ${it.why ? `<div class="pfm-why">根因：${escapeHtml(it.why)}</div>` : ""}
+      <div class="pf-foot">
+        <span>${it.source_project ? `来源 ${escapeHtml(it.source_project)} · ` : ""}${escapeHtml(it.added_at || "")}</span>
+        <div class="pf-actions">
+          <button class="btn btn-sm" data-pfm-act="edit" type="button">编辑</button>
+          <button class="btn btn-sm btn-danger" data-pfm-act="delete" type="button">${isConfirmDel ? "确认删除?" : "删除"}</button>
+        </div>
+      </div>
+    `;
+
+    card.querySelector('[data-pfm-act="edit"]').addEventListener("click", () => {
+      openPfmFormForEdit(it);
+    });
+    card.querySelector('[data-pfm-act="delete"]').addEventListener("click", () => {
+      if (pendingPfmDeleteId === it.id) {
+        pendingPfmDeleteId = null;
+        handleDeleteGlobalPitfall(it.id);
+      } else {
+        pendingPfmDeleteId = it.id;
+        renderPitfallsModal(null);
+        setTimeout(() => {
+          if (pendingPfmDeleteId === it.id) {
+            pendingPfmDeleteId = null;
+            if ($("pitfalls-modal").classList.contains("open")) {
+              renderPitfallsModal(null);
+            }
+          }
+        }, 4000);
+      }
+    });
+
+    listEl.appendChild(card);
+  }
+  renderPfmTagPresets();
+}
+
+async function openPitfallsModal() {
+  pendingPfmDeleteId = null;
+  resetPfmForm();
+  $("pfm-form").classList.remove("open");
+  $("pitfalls-modal").classList.add("open");
+  try {
+    const res = await callTool("app_pitfalls_list", {});
+    if (res && res.structuredContent) {
+      renderPitfallsModal(res.structuredContent);
+    }
+  } catch (err) {
+    showToast(err.message || "加载踩坑库失败");
+  }
+}
+
+function closePitfallsModal() {
+  pendingPfmDeleteId = null;
+  $("pitfalls-modal").classList.remove("open");
+}
+
+async function handlePfmFormSubmit(e) {
+  e.preventDefault();
+  const pid = $("pfm-id-input").value.trim();
+  const tags = parseTagInputString($("pfm-tags-input").value);
+  const severity = $("pfm-sev-select").value;
+  const rule = $("pfm-rule-input").value.trim();
+  const why = $("pfm-why-input").value.trim();
+  const sourceProject = $("pfm-source-input").value.trim();
+
+  if (!pid) {
+    showToast("请填写唯一 ID（英文短横线，如 urllib-timeout）");
+    $("pfm-id-input").focus();
+    return;
+  }
+  if (!tags.length) {
+    showToast("请至少填写一个标签");
+    $("pfm-tags-input").focus();
+    return;
+  }
+  if (!rule) {
+    showToast("请填写踩坑规则正文");
+    $("pfm-rule-input").focus();
+    return;
+  }
+
+  try {
+    const res = await callTool("app_pitfalls_upsert", {
+      id: pid,
+      tags,
+      severity,
+      rule,
+      why,
+      source_project: sourceProject,
+    });
+    if (res && res.structuredContent) {
+      renderPitfallsModal(res.structuredContent);
+      resetPfmForm();
+      $("pfm-form").classList.remove("open");
+      showToast(res.structuredContent.notice || "踩坑条目已保存");
+      refreshBootstrapPreview();
+    }
+  } catch (err) {
+    showToast(err.message || "保存踩坑条目失败");
+  }
+}
+
+async function handleDeleteGlobalPitfall(pid) {
+  try {
+    const res = await callTool("app_pitfalls_delete", { id: pid });
+    if (res && res.structuredContent) {
+      renderPitfallsModal(res.structuredContent);
+      showToast(res.structuredContent.notice || "已删除踩坑条目");
+      refreshBootstrapPreview();
+    }
+  } catch (err) {
+    showToast(err.message || "删除踩坑条目失败");
+  }
+}
+
 async function copyTextSafe(text, label = "交接包") {
   if (!text || !text.trim()) {
     showToast("暂无可复制内容");
@@ -1274,7 +1696,9 @@ function bindEvents() {
   $("btn-footer-exit").addEventListener("click", exitToGallery);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if ($("env-modal").classList.contains("open")) {
+      if ($("pitfalls-modal").classList.contains("open")) {
+        closePitfallsModal();
+      } else if ($("env-modal").classList.contains("open")) {
         closeHostEnvModal();
       } else if ($("copy-modal").classList.contains("open")) {
         $("copy-modal").classList.remove("open");
@@ -1416,6 +1840,34 @@ function bindEvents() {
     if (isCustom) $("env-scope-custom").focus();
   });
   $("env-entry-form").addEventListener("submit", handleEnvEntryFormSubmit);
+
+  // Bootstrap card & Global Pitfalls modal events
+  $("btn-boot-manage-pf").addEventListener("click", openPitfallsModal);
+  $("boot-ws-input").addEventListener("input", scheduleBootstrapPreview);
+  $("boot-brief-input").addEventListener("input", scheduleBootstrapPreview);
+  $("btn-boot-copy").addEventListener("click", handleCopyBootstrapPack);
+  $("btn-boot-write").addEventListener("click", handleWriteBootstrapFile);
+
+  $("btn-pfm-close").addEventListener("click", closePitfallsModal);
+  $("pitfalls-modal").addEventListener("click", (e) => {
+    if (e.target === $("pitfalls-modal")) closePitfallsModal();
+  });
+  $("pfm-tag-filter").addEventListener("change", () => renderPitfallsModal(null));
+  $("btn-pfm-toggle-form").addEventListener("click", () => {
+    const form = $("pfm-form");
+    if (form.classList.contains("open") && $("pfm-edit-mode").value === "create") {
+      form.classList.remove("open");
+    } else {
+      resetPfmForm();
+      form.classList.add("open");
+      $("pfm-id-input").focus();
+    }
+  });
+  $("btn-pfm-cancel").addEventListener("click", () => {
+    resetPfmForm();
+    $("pfm-form").classList.remove("open");
+  });
+  $("pfm-form").addEventListener("submit", handlePfmFormSubmit);
 }
 
 // Register SDK handlers BEFORE connect()
@@ -1462,6 +1914,7 @@ async function init() {
   if (!packs.length) {
     await refreshGallery(true);
   }
+  await refreshBootstrapPreview();
 }
 
 init();

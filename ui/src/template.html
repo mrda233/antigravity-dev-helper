@@ -195,6 +195,155 @@
     overflow-y: auto;
     padding: 12px 12px 18px 12px;
   }
+  /* Bootstrap Card inside Gallery */
+  .boot-card {
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--color-border-primary, rgba(128, 128, 128, 0.28)));
+    background:
+      radial-gradient(ellipse 95% 65% at 10% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 72%),
+      var(--color-background-secondary, #181b23);
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .boot-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .boot-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--color-text-primary, #eceef4);
+  }
+  .boot-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .boot-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 23px;
+    padding: 0 9px;
+    border-radius: 99px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.3));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-secondary, #8f98ad);
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    cursor: pointer;
+    user-select: none;
+    transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  }
+  .boot-chip:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--color-text-primary, #eceef4);
+  }
+  .boot-chip.selected {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .boot-chip.locked {
+    background: color-mix(in srgb, var(--color-text-primary, #888) 12%, transparent);
+    border-color: var(--color-border-primary, rgba(128, 128, 128, 0.32));
+    color: var(--color-text-secondary, #8f98ad);
+    cursor: default;
+    opacity: 0.85;
+  }
+  .boot-inputs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 6px;
+  }
+  .boot-preview-details {
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.22));
+    border-radius: 8px;
+    background: var(--color-background-primary, #12141a);
+    padding: 5px 9px;
+  }
+  .boot-preview-details summary {
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--color-text-secondary, #8f98ad);
+    user-select: none;
+  }
+  .boot-preview-pre {
+    margin: 6px 0 2px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--color-background-secondary, #181b23);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    user-select: text;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+  .boot-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .sev-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    text-transform: uppercase;
+  }
+  .sev-critical {
+    background: color-mix(in srgb, var(--danger) 18%, transparent);
+    color: var(--danger);
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  }
+  .sev-high {
+    background: color-mix(in srgb, var(--warn) 18%, transparent);
+    color: var(--warn);
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  }
+  .sev-normal {
+    background: color-mix(in srgb, var(--color-text-primary, #888) 10%, transparent);
+    color: var(--color-text-secondary, #8f98ad);
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
+  }
+  .pfm-why {
+    font-size: 11px;
+    color: var(--color-text-secondary, #8f98ad);
+    word-break: break-word;
+  }
+  .pfm-preset-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .pfm-preset-btn {
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 99px;
+    border: 1px solid var(--color-border-primary, rgba(128, 128, 128, 0.28));
+    background: var(--color-background-primary, #12141a);
+    color: var(--color-text-secondary, #8f98ad);
+    font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    cursor: pointer;
+  }
+  .pfm-preset-btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
   .pack-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -1161,6 +1310,43 @@
     </header>
 
     <div class="pack-grid-wrap">
+      <!-- New Project Bootstrap Card -->
+      <section id="bootstrap-card" class="boot-card" aria-label="新项目启动包">
+        <div class="boot-head">
+          <span class="boot-title">新项目启动包</span>
+          <span class="pill" id="boot-stats-pill">0 条 · 0.0 KB</span>
+          <span class="spacer"></span>
+          <button id="btn-boot-manage-pf" class="btn btn-sm" type="button" title="新增、编辑或删除全局踩坑条目">维护踩坑库</button>
+        </div>
+
+        <div id="boot-tags-bar" class="boot-chips" aria-label="场景标签筛选"></div>
+
+        <div class="boot-inputs">
+          <input
+            id="boot-ws-input"
+            class="text-input"
+            type="text"
+            placeholder="新项目路径（可选，留空仅带本机环境指纹）..."
+          />
+          <input
+            id="boot-brief-input"
+            class="text-input"
+            type="text"
+            placeholder="一句话项目目标（可选，如：开发一个 Galgame 翻译插件）..."
+          />
+        </div>
+
+        <details id="boot-preview-details" class="boot-preview-details">
+          <summary id="boot-preview-summary">展开启动包 Markdown 预览</summary>
+          <pre id="boot-preview-pre" class="boot-preview-pre"></pre>
+        </details>
+
+        <div class="boot-actions">
+          <button id="btn-boot-copy" class="btn btn-primary" type="button">复制启动包（丢进新对话）</button>
+          <button id="btn-boot-write" class="btn" type="button" disabled title="填写有效项目路径后可写入 <workspace>/.antigravity/bootstrap.md">写入 bootstrap.md</button>
+        </div>
+      </section>
+
       <div id="pack-grid" class="pack-grid"></div>
       <div id="gal-empty" class="empty-state" style="display:none;">
         <strong>尚未发现交接包</strong>
@@ -1439,6 +1625,53 @@
           <pre id="env-preview-pre" class="env-preview-pre"></pre>
           <div id="env-path-note" class="env-path-note"></div>
         </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- Global Pitfalls Manager Modal -->
+  <div id="pitfalls-modal" class="modal-backdrop">
+    <div class="modal-card modal-lg">
+      <div class="env-modal-head">
+        <div class="env-modal-top">
+          <span class="env-modal-title">全局踩坑库管理</span>
+          <span class="pill" id="pfm-count-pill">0 条</span>
+          <span class="spacer"></span>
+          <select id="pfm-tag-filter" class="text-input" style="flex:0 0 155px;height:24px;font-size:11px;">
+            <option value="">全部标签</option>
+          </select>
+          <button id="btn-pfm-toggle-form" class="btn btn-sm btn-primary" type="button">+ 新增条目</button>
+          <button id="btn-pfm-close" class="btn btn-sm" type="button">关闭</button>
+        </div>
+        <div class="env-sub-hint">跨项目复用的避坑铁律存储在 <code>PLUGIN_DATA/pitfalls.json</code>，保存后即时联动「新项目启动包」。</div>
+      </div>
+
+      <div class="env-modal-body">
+        <form id="pfm-form" class="env-form">
+          <input id="pfm-edit-mode" type="hidden" value="create" />
+          <div class="env-grid-2">
+            <input id="pfm-id-input" class="text-input" type="text" placeholder="唯一 ID（英文短横线，如 urllib-timeout）" />
+            <select id="pfm-sev-select" class="text-input">
+              <option value="critical">CRITICAL（红线级）</option>
+              <option value="high" selected>HIGH（高优先级）</option>
+              <option value="normal">NORMAL（常规提示）</option>
+            </select>
+          </div>
+          <input id="pfm-tags-input" class="text-input" type="text" placeholder="标签（逗号分隔，如 antigravity-mcp, python-stdlib）" />
+          <div id="pfm-tag-presets" class="pfm-preset-row"></div>
+          <textarea id="pfm-rule-input" placeholder="必填：精炼单句可执行铁律（建议 <= 120 字）..."></textarea>
+          <div class="env-grid-2">
+            <input id="pfm-why-input" class="text-input" type="text" placeholder="选填：简短根因说明（why）" />
+            <input id="pfm-source-input" class="text-input" type="text" placeholder="选填：来源项目（如 antigravity-dev-helper）" />
+          </div>
+          <div class="env-inline-row">
+            <span class="spacer"></span>
+            <button id="btn-pfm-cancel" class="btn btn-sm" type="button">取消</button>
+            <button id="btn-pfm-submit" class="btn btn-sm btn-primary" type="submit">保存条目</button>
+          </div>
+        </form>
+
+        <div id="pfm-list" class="env-list"></div>
       </div>
     </div>
   </div>

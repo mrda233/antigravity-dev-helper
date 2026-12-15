@@ -24,6 +24,9 @@ Trigger this skill whenever the user asks to:
   - "这个仓库/项目的 Git 提交身份改成 xxx <xxx@corp.com>"
   - "把当前项目的 Git 身份恢复成本机默认 / 查看当前生效的 Git 身份"
   - "把本机默认 Git 提交身份改成 xxx <xxx@example.com>"
+- **New-Project Bootstrap & Cross-Project Pitfall Promotion**:
+  - Starting a brand-new project or cold-booting a repo (`bootstrap` with scene `tags`)
+  - Promoting a reusable lesson from debugging or handoff into the global pitfalls library (`promote_pitfall`)
 
 ## Core Red Lines
 
@@ -239,6 +242,15 @@ Only if **both** MCP `dev_handoff_run` and `run_command` are unavailable:
    - `## 3. 当前激活避坑段（高优先级约束）`
    - `## 4. 当前 Plan、下一步与焦点文件`
 4. Present the brief (or save it if a writable target path is available) so the user can paste it into a new session bound to the real target workspace.
+
+---
+
+## New-Project Bootstrap & Cross-Project Pitfall Promotion (`pitfalls.json`)
+
+Cross-project pitfalls live in `PLUGIN_DATA/pitfalls.json` (shared across projects via `env_profile.get_data_dir()`, orthogonal to per-project `.handoff/state.json` TTL pitfalls):
+
+- **Cold-start a new project (`bootstrap`)**: When starting a new repository or cold-booting a project, call `dev_handoff_run` with `{"action": "bootstrap", "workspace": "<workspace_root>", "tags": ["antigravity-mcp", "python-stdlib"]}` (omit `workspace` to probe host OS/Python only; pass `"write_file": true` to also write `<workspace>/.antigravity/bootstrap.md` and exclude it in `.git/info/exclude`). Output is capped at `<= 12 KB`.
+- **Promote reusable lessons (`promote_pitfall`)**: After fixing a non-obvious bug or during Handoff when a lesson applies across future projects, call `dev_handoff_run` with `{"action": "promote_pitfall", "id": "kebab-case-id", "tags": ["python-stdlib"], "severity": "high", "rule": "...", "why": "...", "source_project": "<repo_name>"}` (upserts by `id`; query existing entries anytime via `{"action": "list_pitfalls"}`).
 
 ---
 

@@ -140,8 +140,17 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertEqual(meta["ui"]["resourceUri"], mcp_server.APP_URI)
         entry_types = {e["type"] for e in meta["com.google.antigravity/ui"]["entrypoints"]}
         self.assertEqual(entry_types, {"aux_pane", "global"})
-        self.assertEqual(len(app_only), 13)
-        self.assertTrue({"get_host_env", "mutate_host_env", "mutate_repo_git_identity"}.issubset(set(app_only)))
+        self.assertEqual(len(app_only), 18)
+        self.assertTrue({
+            "get_host_env",
+            "mutate_host_env",
+            "mutate_repo_git_identity",
+            "app_bootstrap_preview",
+            "app_bootstrap_write",
+            "app_pitfalls_list",
+            "app_pitfalls_upsert",
+            "app_pitfalls_delete",
+        }.issubset(set(app_only)))
 
     def test_resources_read_returns_bundled_html(self) -> None:
         resp = self._rpc("resources/read", {"uri": mcp_server.APP_URI})
@@ -277,7 +286,9 @@ class TestDevHandoffMCPServer(unittest.TestCase):
         self.assertEqual(len(lines), 3)
         r1, r2, r3 = [json.loads(ln) for ln in lines]
         self.assertEqual(r1["result"]["serverInfo"]["name"], "antigravity-dev-helper")
-        self.assertEqual(len(r2["result"]["tools"]), 15)
+        self.assertEqual(len(r2["result"]["tools"]), 20)
+        visible_tools = [t["name"] for t in r2["result"]["tools"] if not ((t.get("_meta") or {}).get("ui") or {}).get("visibility")]
+        self.assertEqual(set(visible_tools), {"open_dev_handoff", "dev_handoff_run"})
         self.assertEqual(r3["result"]["structuredContent"]["current_round"], 2)
 
     def test_pack_card_discovery_token_gauge_and_conversation_title(self) -> None:
