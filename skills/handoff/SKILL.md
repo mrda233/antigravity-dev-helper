@@ -82,7 +82,7 @@ Based **only** on the dehydrated `pending_brief.md` (either inlined from Step 1 
 
 ```json
 {
-  "round_hot": "What changed this round, key technical decisions, and any unresolved errors (<= 1,000 tokens).",
+  "round_hot": "Uncommitted change intent, key technical decisions, unresolved errors, and next-round blockers (<= 1,000 tokens; avoid re-listing already-verified minutiae).",
   "promoted_warm": "Compressed summary of Previous Hot (<= 500 tokens); null on Round 1.",
   "merged_cold": "For Round >= 3, merge Previous Cold + Previous Warm into capped milestones (1-2 sentences/round, <= 450 tokens); empty string on R1-R2.",
   "updated_plan": {
@@ -130,8 +130,8 @@ Based **only** on the dehydrated `pending_brief.md` (either inlined from Step 1 
    - **Keep only implicit traps**: Retain only host-environment quirks, protocol traps, or non-obvious invariants that an AI would predictably break by intuition.
    - **Scope correctly**: Use `scope: "global"` sparingly (hard cap **4** across the whole repo; use `merge` if adding a 5th) and reserve it **only** for permanent cross-cutting red lines — never mix phase-specific implementation plans (which belong in `updated_plan.next_steps`) into a `global` pitfall. Bind file/module-specific rules to `scope: "file"` with exact workspace-relative paths or directory prefixes (`cli/`).
    - **Never touch unrelated sleeping items**: Leave unmentioned `file` pitfalls alone — `assemble` keeps them dormant at 0 tokens and auto-archives them after 4 inactive rounds (unless `pinned: true`).
-3. **Plan `completed` Conciseness**: Keep each item in `updated_plan.completed` to a single short phase/milestone title (e.g. `"Phase 0~2: Core CLI engine & two-stage Skill"`). Do **not** repeat technical implementation details already captured in `round_hot`, which naturally decays across rounds.
-4. **Focus Files**: List at most **4–6** high-value workspace-relative paths for the next session's narrow-read entry points.
+3. **Hot Focus & Plan `completed` Deduplication**: Focus `round_hot` on uncommitted change intent, key architectural decisions, and next-round blockers rather than enumerating already-verified routine details. Keep each item in `updated_plan.completed` to a single short phase/milestone title (e.g. `"Phase 0~2: Core CLI engine & two-stage Skill"`) so Section 2 (`Hot`/`Warm`/`Cold`) and Section 4 (`completed`) never repeat the same narrative.
+4. **Focus Files**: List at most **4–6** high-value workspace-relative paths for the next session's targeted entry points.
 5. **Language Fidelity**: Write all prose fields (`round_hot`, `promoted_warm`, `merged_cold`, `updated_plan`, `pitfall_ops`, `focus_files.reason`) in the user's conversation language (Simplified Chinese for Chinese conversations; do not translate into English). Keep code identifiers, file paths, CLI commands, and original error messages verbatim.
 6. **Do NOT Duplicate Persistent Host Env**: Machine-level facts already shown under `Persistent Host Env` in `pending_brief.md` (Python interpreter path, Git proxy/GCM, default/local Git identity, Java/C++ toolchains) are automatically injected into Section 1 under an independent `<= 500` token budget — do **not** repeat them in `round_hot` or `pitfall_ops`.
 
@@ -236,7 +236,7 @@ Only if **both** MCP `dev_handoff_run` and `run_command` are unavailable:
 1. **Do NOT drift into English** or invent an ad-hoc layout. Strictly keep the **user's conversation language** (for Chinese sessions, use Simplified Chinese headings and descriptions; keep paths, Git commands, branch/commit refs, and raw errors verbatim).
 2. **Preserve Persistent Host Env**: Read `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` via `read_file` (if accessible) and include the active persistent environment entries (Python, Git proxy/identity, relevant toolchains) inside Section 1 so the next session never loses host environment setup.
 3. Output a bounded (≤ 4,500 tokens: ≤ 4,000 core + ≤ 500 host env) manual handoff brief matching the standard 5-section structure (for Chinese sessions, use):
-   - `## 0. 首轮反盲扫纪律`
+   - `## 0. 会话执行纪律（防盲扫 + 反盲猜，必读）`
    - `## 1. 环境与目标工作区说明`（明确标注原绑定工作区已删除、本次为手动降级生成，附上本机常驻环境与新会话需实时核验的 Git/目录项）
    - `## 2. 滚动工作记忆（Hot）`
    - `## 3. 当前激活避坑段（高优先级约束）`

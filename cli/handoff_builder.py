@@ -4,7 +4,7 @@ Module E: HANDOFF.md assembler, <= 4,000 token hard budget gate,
 and automatic `.git/info/exclude` guard.
 
 Section structure:
-  - Section 0: 首轮反盲扫纪律 (~200 tokens, never trimmed when enabled)
+  - Section 0: 会话执行纪律（防盲扫 + 反盲猜，~200 tokens, never trimmed when enabled)
   - Section 1: 环境与 Git 实时快照 (<= 600 tokens)
   - Section 2: 三层滚动工作记忆 (<= 1,950 tokens: Cold <= 450, Warm <= 500, Hot <= 1,000)
   - Section 3: 当前激活避坑段 (<= 350 tokens, never trimmed by global overflow)
@@ -43,11 +43,11 @@ BUDGET_HOT = 1000
 BUDGET_PITFALLS = 350
 BUDGET_PLAN = 500
 
-SECTION_0_GUARDRAILS = """## 0. 首轮反盲扫纪律（必读）
+SECTION_0_GUARDRAILS = """## 0. 会话执行纪律（防盲扫 + 反盲猜，必读）
 
-- 下方 **环境与 Git 快照** 由本地 CLI 实时核验，视为可信基准；**严禁**为了“确认进度”全仓扫描目录或重读已完成模块。
-- 首轮执行 **「先对齐、后窄读」**：先用 3~5 行复述当前目标与本轮拟修改文件清单（最多 3 个）；需要看代码时，仅允许按 Section 4 焦点文件行号切片读取或用精准搜索定位。
-- 早期轮次完整记录与已归档避坑条目保存在 `.handoff/archive/`，仅在遇到跨轮回归或显式溯源需求时按需查阅。"""
+- **防盲扫**：下方 **环境与 Git 快照** 由本地 CLI 实时核验，视为可信基准；**严禁**为了“确认进度”全仓扫描目录，或重读与当前任务无关的已完成模块。
+- **反盲猜（全会话常态）**：进入具体改动或调用任何函数、CLI、接口前，必须先用精准搜索定位并**完整读取其定义、签名与返回值**；宁可多花 1 轮精准读取，严禁凭摘要、半截切片或记忆盲猜参数与字段。
+- **按需对齐**：用户首轮指令已明确时，遵守上述纪律直接执行；仅在目标模糊或涉及高风险操作时，先用 3~5 行复述目标与拟修改范围确认。早期轮次完整记录与已归档避坑条目保存在 `.handoff/archive/`，仅在遇到跨轮回归或显式溯源需求时按需查阅。"""
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -196,6 +196,8 @@ def _render_section_4(
             sym_map[p] = list(entry.get("symbols") or [])
 
     ws = Path(workspace_root).resolve() if workspace_root else Path(probe_data.get("workspace_root") or ".").resolve()
+    git_info = probe_data.get("git") if isinstance(probe_data.get("git"), dict) else {}
+    diff_line_ranges = git_info.get("diff_line_ranges") if isinstance(git_info.get("diff_line_ranges"), dict) else {}
 
     lines: List[str] = ["## 4. 当前 Plan 与本轮焦点入口", ""]
     if completed:
@@ -249,12 +251,18 @@ def _render_section_4(
             p = item["path"]
             reason = f" — {item['reason']}" if item.get("reason") else ""
             syms = sym_map.get(p)
+            file_diff_ranges = diff_line_ranges.get(p)
             if syms is None and (ws / p).is_file():
-                syms = env_probe.extract_file_symbols(ws / p)
+                syms = env_probe.extract_file_symbols(ws / p, changed_lines=file_diff_ranges)
             if syms and max_syms_per_file > 0:
+                selected_syms = env_probe.select_priority_symbols(
+                    syms,
+                    max_symbols=max_syms_per_file,
+                    changed_lines=file_diff_ranges,
+                )
                 sym_tags = ", ".join(
                     f"`{s['name']}`(L{s['start_line']}-L{s['end_line']})"
-                    for s in syms[:max_syms_per_file]
+                    for s in selected_syms
                 )
                 lines.append(f"  - `{p}`{reason}\n    - 符号: {sym_tags}")
             else:

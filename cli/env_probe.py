@@ -70,9 +70,12 @@ SOURCE_EXTS = {
 
 MAX_SYMBOL_FILES = 6
 MAX_SYMBOLS_PER_FILE = 14
+MAX_RAW_SYMBOLS_SCAN = 500
 MAX_TREE_LINES = 60
 MAX_STATUS_LINES = 25
 MAX_DIRTY_FILES = 200
+
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
 def _run_git(
@@ -100,6 +103,43 @@ def _run_git(
         return False, str(exc)
 
 
+def _probe_git_diff_line_ranges(workspace: Path) -> Dict[str, List[List[int]]]:
+    """
+    Lightweight pure-stdlib parser for uncommitted `git diff` (unstaged + staged)
+    added/modified/deleted line intervals per workspace-relative POSIX path.
+    Degrades gracefully to `{}` on non-git repos, errors, or timeouts.
+    """
+    ranges_by_file: Dict[str, List[List[int]]] = {}
+    for diff_args in (["diff", "-U0", "--no-color"], ["diff", "--cached", "-U0", "--no-color"]):
+        ok, out = _run_git(workspace, diff_args, timeout=5.0, strip_output=False)
+        if not ok or not out:
+            continue
+        cur_file = ""
+        for ln in out.splitlines():
+            if ln.startswith("+++ "):
+                raw_path = ln[4:].strip()
+                if raw_path == "/dev/null":
+                    cur_file = ""
+                    continue
+                if raw_path.startswith('"') and raw_path.endswith('"'):
+                    raw_path = raw_path[1:-1]
+                if raw_path.startswith("b/"):
+                    raw_path = raw_path[2:]
+                cur_file = normalize_rel_path(raw_path)
+            elif ln.startswith("@@ ") and cur_file:
+                m = _DIFF_HUNK_RE.match(ln)
+                if not m:
+                    continue
+                start = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                if count == 0:
+                    if start > 0:
+                        ranges_by_file.setdefault(cur_file, []).append([start, start])
+                else:
+                    ranges_by_file.setdefault(cur_file, []).append([start, start + count - 1])
+    return ranges_by_file
+
+
 def _probe_git(workspace: Path) -> Dict[str, Any]:
     ok, inside = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"])
     if not ok or inside.lower() != "true":
@@ -114,6 +154,7 @@ def _probe_git(workspace: Path) -> Dict[str, Any]:
             "dirty_files": [],
             "recent_commit_files": [],
             "changed_files": [],
+            "diff_line_ranges": {},
         }
 
     ok_b, branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"])
@@ -174,6 +215,8 @@ def _probe_git(workspace: Path) -> Dict[str, Any]:
         diff_parts.append(f"[staged]\n{diff_staged}")
     diff_stat = "\n".join(diff_parts).strip()
 
+    diff_line_ranges = _probe_git_diff_line_ranges(workspace) if dirty_files else {}
+
     return {
         "is_git_repo": True,
         "branch": branch if ok_b else "",
@@ -185,6 +228,7 @@ def _probe_git(workspace: Path) -> Dict[str, Any]:
         "dirty_files": dirty_files,
         "recent_commit_files": recent_commit_files,
         "changed_files": changed_files,
+        "diff_line_ranges": diff_line_ranges,
     }
 
 
@@ -370,21 +414,108 @@ def _probe_shallow_tree(workspace: Path, max_depth: int = 2, max_lines: int = MA
     return lines
 
 
-def _extract_python_symbols(text: str, max_symbols: int = MAX_SYMBOLS_PER_FILE) -> List[Dict[str, Any]]:
+def _is_public_symbol(sym: Dict[str, Any]) -> bool:
+    """Return True if a top-level symbol or class method is public (no `_`-prefixed segment)."""
+    name = str(sym.get("name") or "").strip()
+    if not name:
+        return False
+    return all(part and not part.startswith("_") for part in name.split("."))
+
+
+def _symbol_intersects_ranges(
+    sym: Dict[str, Any],
+    changed_lines: Optional[Sequence[Sequence[int]]],
+) -> bool:
+    if not changed_lines:
+        return False
+    try:
+        s_start = int(sym.get("start_line") or 0)
+        s_end = int(sym.get("end_line") or s_start)
+    except Exception:
+        return False
+    if s_end < s_start:
+        s_end = s_start
+    for item in changed_lines:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        try:
+            r_start = int(item[0])
+            r_end = int(item[1])
+        except Exception:
+            continue
+        if s_start <= r_end and r_start <= s_end:
+            return True
+    return False
+
+
+def select_priority_symbols(
+    symbols: Sequence[Dict[str, Any]],
+    max_symbols: int = MAX_SYMBOLS_PER_FILE,
+    changed_lines: Optional[Sequence[Sequence[int]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Select up to `max_symbols` using strict priority buckets, then sort the chosen
+    symbols by source line order for readable skeleton display:
+      1. Symbols intersecting uncommitted `git diff` lines (public first, then internal)
+      2. Public classes, functions, and class methods (non-`_`-prefixed)
+      3. Remaining `_`-prefixed internal helpers by line order
+    """
+    if max_symbols <= 0 or not symbols:
+        return []
+
+    scored: List[Tuple[int, int, int, int, Dict[str, Any]]] = []
+    for idx, sym in enumerate(symbols):
+        if not isinstance(sym, dict):
+            continue
+        diff_hit = bool(sym.get("diff_hit", False)) or _symbol_intersects_ranges(sym, changed_lines)
+        is_pub = _is_public_symbol(sym)
+        if diff_hit and is_pub:
+            tier = 0
+        elif diff_hit:
+            tier = 1
+        elif is_pub:
+            tier = 2
+        else:
+            tier = 3
+        try:
+            start_ln = int(sym.get("start_line") or 0)
+        except Exception:
+            start_ln = 0
+        try:
+            end_ln = int(sym.get("end_line") or start_ln)
+        except Exception:
+            end_ln = start_ln
+        entry = dict(sym)
+        if diff_hit:
+            entry["diff_hit"] = True
+        scored.append((tier, start_ln, end_ln, idx, entry))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    chosen = scored[:max_symbols]
+    # Re-sort chosen symbols by ascending source line number for clean display
+    chosen.sort(key=lambda item: (item[1], item[2], item[3]))
+    return [item[4] for item in chosen]
+
+
+def _extract_python_symbols(
+    text: str,
+    max_symbols: Optional[int] = MAX_SYMBOLS_PER_FILE,
+    changed_lines: Optional[Sequence[Sequence[int]]] = None,
+) -> List[Dict[str, Any]]:
     symbols: List[Dict[str, Any]] = []
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return _extract_regex_symbols(text, ".py", max_symbols=max_symbols)
+        return _extract_regex_symbols(text, ".py", max_symbols=max_symbols, changed_lines=changed_lines)
 
     for node in tree.body:
-        if len(symbols) >= max_symbols:
+        if len(symbols) >= MAX_RAW_SYMBOLS_SCAN:
             break
         if isinstance(node, ast.ClassDef):
             end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
             symbols.append({"kind": "class", "name": node.name, "start_line": node.lineno, "end_line": end_ln})
             for sub in node.body:
-                if len(symbols) >= max_symbols:
+                if len(symbols) >= MAX_RAW_SYMBOLS_SCAN:
                     break
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if sub.name.startswith("__") and sub.name != "__init__":
@@ -399,7 +530,10 @@ def _extract_python_symbols(text: str, max_symbols: int = MAX_SYMBOLS_PER_FILE) 
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
             symbols.append({"kind": "def", "name": node.name, "start_line": node.lineno, "end_line": end_ln})
-    return symbols
+
+    if max_symbols is None:
+        return symbols
+    return select_priority_symbols(symbols, max_symbols=max_symbols, changed_lines=changed_lines)
 
 
 def _estimate_brace_end_line(lines: List[str], start_idx: int) -> int:
@@ -418,7 +552,12 @@ def _estimate_brace_end_line(lines: List[str], start_idx: int) -> int:
     return start_idx + 1
 
 
-def _extract_regex_symbols(text: str, ext: str, max_symbols: int = MAX_SYMBOLS_PER_FILE) -> List[Dict[str, Any]]:
+def _extract_regex_symbols(
+    text: str,
+    ext: str,
+    max_symbols: Optional[int] = MAX_SYMBOLS_PER_FILE,
+    changed_lines: Optional[Sequence[Sequence[int]]] = None,
+) -> List[Dict[str, Any]]:
     lines = text.splitlines()
     symbols: List[Dict[str, Any]] = []
 
@@ -452,7 +591,7 @@ def _extract_regex_symbols(text: str, ext: str, max_symbols: int = MAX_SYMBOLS_P
         ]
 
     for idx, ln in enumerate(lines):
-        if len(symbols) >= max_symbols:
+        if len(symbols) >= MAX_RAW_SYMBOLS_SCAN:
             break
         for kind, pat in patterns:
             m = pat.match(ln)
@@ -465,11 +604,18 @@ def _extract_regex_symbols(text: str, ext: str, max_symbols: int = MAX_SYMBOLS_P
                     "end_line": end_ln,
                 })
                 break
-    return symbols
+
+    if max_symbols is None:
+        return symbols
+    return select_priority_symbols(symbols, max_symbols=max_symbols, changed_lines=changed_lines)
 
 
-def extract_file_symbols(file_path: Path, max_symbols: int = MAX_SYMBOLS_PER_FILE) -> List[Dict[str, Any]]:
-    """Extract exported/top-level symbol names and line ranges without function bodies."""
+def extract_file_symbols(
+    file_path: Path,
+    max_symbols: int = MAX_SYMBOLS_PER_FILE,
+    changed_lines: Optional[Sequence[Sequence[int]]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract exported/top-level symbol names and line ranges prioritized by diff overlap and visibility."""
     if not file_path.is_file():
         return []
     ext = file_path.suffix.lower()
@@ -479,14 +625,15 @@ def extract_file_symbols(file_path: Path, max_symbols: int = MAX_SYMBOLS_PER_FIL
     if not text:
         return []
     if ext == ".py":
-        return _extract_python_symbols(text, max_symbols=max_symbols)
-    return _extract_regex_symbols(text, ext, max_symbols=max_symbols)
+        return _extract_python_symbols(text, max_symbols=max_symbols, changed_lines=changed_lines)
+    return _extract_regex_symbols(text, ext, max_symbols=max_symbols, changed_lines=changed_lines)
 
 
 def _probe_changed_symbols(
     workspace: Path,
     changed_files: List[str],
     max_files: int = MAX_SYMBOL_FILES,
+    diff_line_ranges: Optional[Dict[str, List[List[int]]]] = None,
 ) -> List[Dict[str, Any]]:
     candidates: List[str] = []
     for rel in changed_files:
@@ -511,10 +658,11 @@ def _probe_changed_symbols(
             if len(candidates) >= max_files:
                 break
 
+    ranges_map = diff_line_ranges or {}
     results: List[Dict[str, Any]] = []
     for rel in candidates[:max_files]:
         fp = workspace / rel
-        syms = extract_file_symbols(fp)
+        syms = extract_file_symbols(fp, changed_lines=ranges_map.get(rel))
         if syms:
             results.append({"path": rel, "symbols": syms})
     return results
@@ -524,17 +672,21 @@ def probe_workspace(workspace_root: Path) -> Dict[str, Any]:
     """
     Probe target workspace deterministically and return structured snapshot:
       - workspace_root (str)
-      - git (branch, head_commit, recent_commits, status_short, diff_stat, changed_files)
+      - git (branch, head_commit, recent_commits, status_short, diff_stat, changed_files, diff_line_ranges)
       - tech_stack (stacks, package_managers, markers, commands)
       - shallow_tree (2-level filtered lines)
-      - file_symbols (up to 6 changed/core source files with line-ranged symbols)
+      - file_symbols (up to 6 changed/core source files with priority-ranked line-ranged symbols)
       - changed_files (normalized POSIX relative paths for Module D pitfall activation)
     """
     ws = Path(workspace_root).resolve()
     git_info = _probe_git(ws)
     tech_stack = _probe_tech_stack(ws)
     shallow_tree = _probe_shallow_tree(ws, max_depth=2)
-    file_symbols = _probe_changed_symbols(ws, git_info["changed_files"])
+    file_symbols = _probe_changed_symbols(
+        ws,
+        git_info["changed_files"],
+        diff_line_ranges=git_info.get("diff_line_ranges"),
+    )
     host_env = env_profile.resolve_host_env(
         ws,
         tech_stack=tech_stack,

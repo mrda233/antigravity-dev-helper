@@ -23,7 +23,7 @@
   2. **Agent 提炼（通过 `skills/handoff/SKILL.md`）**：仅读取精简后的 `.handoff/pending_brief.md`，严格保持与用户对话一致的语言（中文对话全程输出简体中文），生成结构化 `.handoff/delta.json`。
   3. **`assemble`**：校验 `delta.json`，执行三层滚动记忆（`Hot` → `Warm` → `Cold`，自动归档完整上轮 `Hot` 至 `.handoff/archive/round_XX.md`）、避坑规则按路径激活与 4 轮 TTL 自动归档（`pitfalls_archive.md`），最终渲染 `.handoff/HANDOFF.md`。
 - **双轨独立预算隔离（核心 `≤ 4,000` + 本机环境 `≤ 500` = 总计 `≤ 4,500` Token）**：
-  - **核心项目交接（`Section 0~4`）严格封顶 `≤ 4,000` Token**：超限时按确定性顺序渐进裁剪（`2 层目录树` → `符号骨架` → `精简 Git/Plan` → `Cold` → `Warm` → 万不得已才裁剪 `Hot` 尾部），**永不裁切** `Section 0` 首轮反盲扫纪律与 `Section 3` 当前激活避坑段。
+  - **核心项目交接（`Section 0~4`）严格封顶 `≤ 4,000` Token**：超限时按确定性顺序渐进裁剪（`2 层目录树` → `符号骨架` → `精简 Git/Plan` → `Cold` → `Warm` → 万不得已才裁剪 `Hot` 尾部），**永不裁切** `Section 0` 会话执行纪律（防盲扫 + 反盲猜）与 `Section 3` 当前激活避坑段。
   - **跨项目本机常驻环境独立 `≤ 500` Token 槽位**：持久化在插件用户数据目录 `~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json`（绝不进任何业务仓库），支持实时自动探测与手动固化 Python、Git 代理/GCM、Java（JDK/Maven/Gradle）、C++（MSVC/CMake/vcpkg）、Node、Rust、Docker 等环境；支持 `scope: "always"`（全项目常驻）与 `scope: "stack:java"` / `"stack:cpp"`（按技术栈自动唤醒，无关仓库占 0 Token），**彻底免疫滚动压缩，绝不挤占核心 4,000 Token 预算**。
   - **Git 提交身份严格优先级**：**当前仓库局部 `.git/config` > `env_profile.json` 本机默认 > Git 全局配置**。本机环境条目与仓库局部 Git 身份均支持**自然语言指令、CLI 与可视化面板**三种管理方式。
 - **作用域避坑生命周期（防膨胀）**：
@@ -71,7 +71,7 @@ Agent 会自动触发 `dev-handoff` 技能执行 `prepare` → 编写 `delta.jso
 - *“把这个仓库的 Git 身份恢复成本机默认”*
 
 #### 4. 新对话低 Token 续写
-从侧边栏或全局导航打开 **Dev 助手**，点击目标项目的 **一键复制**（或侧边栏 **挂载到下条消息**），粘贴进新对话即可。`Section 0` 会约束新会话先用 3~5 行对齐目标，仅按 `Section 4` 行号切片窄读，避免盲扫全仓。
+从侧边栏或全局导航打开 **Dev 助手**，点击目标项目的 **一键复制**（或侧边栏 **挂载到下条消息**），粘贴进新对话即可。`Section 0` 会约束新会话防盲扫、反盲猜（调用或修改前先精准定位并完整读取定义、签名与返回值），同时避免盲扫全仓。
 
 #### 5. CLI 命令速查（Windows）
 
@@ -182,7 +182,7 @@ Lightweight local working-memory & low-token handoff engine for multi-session co
   2. Agent (via `skills/handoff/SKILL.md`): Reads only `.handoff/pending_brief.md`, preserves the user's conversation language, and authors structured `.handoff/delta.json`.
   3. `assemble`: Validates `delta.json`, executes 3-tier rolling memory (`Hot` → `Warm` → `Cold`, archiving full prior `Hot` to `.handoff/archive/round_XX.md`), runs deterministic pitfall activation & 4-round TTL auto-archiving (`pitfalls_archive.md`), and renders `.handoff/HANDOFF.md`.
 - **Dual-Budget Isolation (`<= 4,000` Core + `<= 500` Host Env = `<= 4,500` Total)**:
-  - Core project sections (`Section 0~4` without Host Env) enforce a strict `<= 4,000` token ceiling via deterministic progressive trimming (`2L tree` → `symbol skeletons` → `compact Git/Plan` → `Cold` → `Warm` → `Hot tail` only as last resort), **never** trimming Section 0 anti-blind-scan guardrails or Section 3 active pitfalls.
+  - Core project sections (`Section 0~4` without Host Env) enforce a strict `<= 4,000` token ceiling via deterministic progressive trimming (`2L tree` → `symbol skeletons` → `compact Git/Plan` → `Cold` → `Warm` → `Hot tail` only as last resort), **never** trimming Section 0 anti-blind-scan & anti-guesswork guardrails or Section 3 active pitfalls.
   - Persistent cross-project Host Env (`~/.gemini/antigravity/plugin_data/antigravity-dev-helper/env_profile.json` + live auto-detection for Python, Git proxy/GCM, Java, C++, etc.) gets an **independent `<= 500` token budget** inside Section 1 — completely immune to rolling compression and never stealing tokens from project memory.
   - Git commit identity follows strict precedence: **Repo Local (`.git/config`) > Profile Default (`env_profile.json`) > Git Global**. Both Host Env entries and Repo-Local Git identity can be managed via natural language, CLI, or the MCP App modal.
 - **Scoped Pitfall Lifecycle**:

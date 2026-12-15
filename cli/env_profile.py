@@ -489,15 +489,37 @@ def _format_identity(name: str, email: str) -> str:
     return ""
 
 
+def _format_git_c_flags(name: str, email: str) -> str:
+    """Build copy-pasteable `git -c user.name=... -c user.email=...` flags."""
+    parts: List[str] = []
+    n = (name or "").strip()
+    e = (email or "").strip()
+
+    def _fmt_val(val: str) -> str:
+        if any(ch.isspace() or ch in "\"'" for ch in val):
+            escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+            return f'"{escaped}"'
+        return val
+
+    if n:
+        parts.append(f"-c user.name={_fmt_val(n)}")
+    if e:
+        parts.append(f"-c user.email={_fmt_val(e)}")
+    return " ".join(parts)
+
+
 def resolve_git_identity(
     runtime_git: Dict[str, Any],
     profile: Dict[str, Any],
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """
     Resolve effective Git commit identity with strict precedence:
       1. Repo local `.git/config` (`git config --local`)
       2. User `env_profile.json` `git_identity_default`
       3. Global / effective `git config`
+
+    Also reports `gitconfig_active` indicating whether Git's own effective config
+    (`.git/config` or `~/.gitconfig`) already resolves to this exact complete identity.
     """
     loc = runtime_git.get("identity_local") or {}
     eff = runtime_git.get("identity_effective") or {}
@@ -510,6 +532,15 @@ def resolve_git_identity(
     eff_name = str(eff.get("name") or "").strip()
     eff_email = str(eff.get("email") or "").strip()
 
+    def _is_gitconfig_active(target_name: str, target_email: str) -> bool:
+        if not (eff_name and eff_email):
+            return False
+        if target_name and eff_name != target_name:
+            return False
+        if target_email and eff_email != target_email:
+            return False
+        return True
+
     if loc_name or loc_email:
         name = loc_name or prof_name or eff_name
         email = loc_email or prof_email or eff_email
@@ -518,6 +549,7 @@ def resolve_git_identity(
             "name": name,
             "email": email,
             "display": _format_identity(name, email),
+            "gitconfig_active": _is_gitconfig_active(name, email),
         }
 
     if prof_name or prof_email:
@@ -528,6 +560,7 @@ def resolve_git_identity(
             "name": name,
             "email": email,
             "display": _format_identity(name, email),
+            "gitconfig_active": _is_gitconfig_active(name, email),
         }
 
     if eff_name or eff_email:
@@ -536,9 +569,10 @@ def resolve_git_identity(
             "name": eff_name,
             "email": eff_email,
             "display": _format_identity(eff_name, eff_email),
+            "gitconfig_active": _is_gitconfig_active(eff_name, eff_email),
         }
 
-    return {"source": "unset", "name": "", "email": "", "display": ""}
+    return {"source": "unset", "name": "", "email": "", "display": "", "gitconfig_active": False}
 
 
 def resolve_host_env(
@@ -564,15 +598,26 @@ def resolve_host_env(
     # 1. Git Identity (always resolved by strict Repo-Local > Profile-Default > Git-Global precedence)
     git_id = resolve_git_identity(rt.get("git") or {}, prof)
     if is_git_repo and git_id["display"]:
+        gitconfig_active = bool(git_id.get("gitconfig_active", False))
+        c_flags = _format_git_c_flags(git_id.get("name", ""), git_id.get("email", ""))
         if git_id["source"] == "repo_local":
             label = "Git 身份（项目局部优先）"
-            note = f"`{git_id['display']}`（来自当前仓库 `.git/config`，优先于本机默认）"
+            if gitconfig_active:
+                note = f"`{git_id['display']}`（已写入当前仓库 `.git/config` 生效，直接 `git commit` 即可，无需重复传参）"
+            else:
+                note = f"`{git_id['display']}`（仓库 `.git/config` 未完整生效，执行 git commit 时必须显式带 `{c_flags}`）"
         elif git_id["source"] == "profile_default":
             label = "Git 身份（本机默认）"
-            note = f"`{git_id['display']}`"
+            if gitconfig_active:
+                note = f"`{git_id['display']}`（已在本机/仓库 gitconfig 中生效，直接 `git commit` 即可，无需重复传参）"
+            else:
+                note = f"`{git_id['display']}`（仅存于插件常驻配置，尚未写入本机/仓库 gitconfig，执行 git commit 时必须显式带 `{c_flags}`）"
         else:
             label = "Git 身份（Git 全局）"
-            note = f"`{git_id['display']}`"
+            if gitconfig_active:
+                note = f"`{git_id['display']}`（已在全局 `~/.gitconfig` 生效，直接 `git commit` 即可，无需重复传参）"
+            else:
+                note = f"`{git_id['display']}`（全局 `~/.gitconfig` 未完整生效，执行 git commit 时必须显式带 `{c_flags}`）"
         active_items.append({
             "id": "__git_identity__",
             "category": label,

@@ -159,6 +159,85 @@ class TestEnvProbe(unittest.TestCase):
             self.assertEqual([p["id"] for p in active], ["p_99"])
             self.assertEqual(sleeping_count, 0)
 
+    def test_symbol_skeleton_priority_public_and_diff_over_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            _git(ws, "init")
+            _git(ws, "config", "user.email", "test@example.com")
+            _git(ws, "config", "user.name", "Test User")
+            (ws / "cli").mkdir()
+
+            lines = ["# -*- coding: utf-8 -*-"]
+            for i in range(1, 11):
+                lines.append(f"def _helper_{i:02d}(x):")
+                lines.append(f"    return x + {i}")
+                lines.append("")
+            lines.extend([
+                "class Engine:",
+                "    def __init__(self):",
+                "        self.ready = True",
+                "",
+                "    def _internal_step(self):",
+                "        return 0",
+                "",
+                "    def run_pipeline(self):",
+                "        return 1",
+                "",
+                "def promote_pitfall(pid):",
+                "    return pid",
+                "",
+                "def list_pitfalls():",
+                "    return []",
+                "",
+                "def generate_bootstrap(tags):",
+                "    return tags",
+                "",
+            ])
+            target = ws / "cli" / "store.py"
+            original_src = "\n".join(lines)
+            target.write_text(original_src, encoding="utf-8")
+            _git(ws, "add", ".")
+            _git(ws, "commit", "-m", "init store")
+
+            # 1. No diff yet: public class/method/functions MUST beat top 10 `_helper_*` privates
+            syms_8 = env_probe.extract_file_symbols(target, max_symbols=8)
+            names_8 = [s["name"] for s in syms_8]
+            for expected_pub in ("Engine", "Engine.run_pipeline", "promote_pitfall", "list_pitfalls", "generate_bootstrap"):
+                self.assertIn(expected_pub, names_8)
+            # Output stays sorted by ascending source line number
+            start_lines = [s["start_line"] for s in syms_8]
+            self.assertEqual(start_lines, sorted(start_lines))
+
+            # Also verify handoff_builder Section 4 secondary truncation (max_syms_per_file=5) preserves public APIs
+            probe_clean = env_probe.probe_workspace(ws)
+            built_clean = handoff_builder.build_handoff_markdown(
+                state={
+                    "current_round": 1,
+                    "memory": {"cold": "", "warm": "", "hot": "Checked store."},
+                    "plan": {"completed": [], "current_task": "Inspect store", "next_steps": []},
+                    "focus_files": [{"path": "cli/store.py", "reason": "Store module"}],
+                },
+                probe_data=probe_clean,
+                active_pitfalls=[],
+                workspace_root=ws,
+            )
+            self.assertIn("`promote_pitfall`", built_clean["markdown"])
+            self.assertIn("`generate_bootstrap`", built_clean["markdown"])
+            self.assertIn("`Engine.run_pipeline`", built_clean["markdown"])
+
+            # 2. Modify private `_helper_09` in working tree: diff-intersecting symbol MUST win priority
+            modified_src = original_src.replace("return x + 9", "return x + 999")
+            target.write_text(modified_src, encoding="utf-8")
+            probe_dirty = env_probe.probe_workspace(ws)
+            self.assertIn("cli/store.py", probe_dirty["git"]["diff_line_ranges"])
+
+            store_entry = next(f for f in probe_dirty["file_symbols"] if f["path"] == "cli/store.py")
+            # Even when truncated down to 3 symbols, diff-touched `_helper_09` must stay included
+            top3 = env_probe.select_priority_symbols(store_entry["symbols"], max_symbols=3)
+            top3_names = [s["name"] for s in top3]
+            self.assertIn("_helper_09", top3_names)
+            self.assertEqual([s["start_line"] for s in top3], sorted(s["start_line"] for s in top3))
+
 
 class TestChatDehydrator(unittest.TestCase):
     def _build_large_coding_transcript(self, path: Path) -> None:
@@ -508,9 +587,21 @@ class TestHardBudgetTrimAndTwoStageCLI(unittest.TestCase):
         )
         self.assertTrue(built["within_budget"])
         self.assertLessEqual(built["total_tokens_est"], 1100)
-        self.assertIn("首轮反盲扫纪律", built["markdown"])
+        self.assertIn("会话执行纪律", built["markdown"])
+        self.assertIn("反盲猜", built["markdown"])
         self.assertIn("CRITICAL_PITFALL_MUST_SURVIVE", built["markdown"])
         self.assertIn("critical_bug_marker", built["markdown"])
+
+    def test_section_0_guardrails_anti_blind_scan_and_anti_guesswork(self) -> None:
+        sec0 = handoff_builder.SECTION_0_GUARDRAILS
+        self.assertNotIn("窄读", sec0)
+        self.assertNotIn("先对齐、后窄读", sec0)
+        self.assertNotIn("仅允许按 Section 4 焦点文件行号切片读取", sec0)
+        self.assertIn("防盲扫", sec0)
+        self.assertIn("反盲猜", sec0)
+        self.assertIn("完整读取其定义、签名与返回值", sec0)
+        self.assertIn("严禁凭摘要、半截切片或记忆盲猜参数与字段", sec0)
+        self.assertIn("用户首轮指令已明确时", sec0)
 
     def test_end_to_end_prepare_and_assemble_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -876,7 +967,7 @@ class TestPhase4EdgeCasesAndStress(unittest.TestCase):
             )
             self.assertTrue(built["within_budget"], f"Exceeded budget {budget}: {built['total_tokens_est']}")
             self.assertLessEqual(built["total_tokens_est"], budget)
-            self.assertIn("首轮反盲扫纪律", built["markdown"])
+            self.assertIn("会话执行纪律", built["markdown"])
             self.assertIn("GLOBAL_REDLINE_ONE", built["markdown"])
             self.assertIn("FILE_TRAP_TWO", built["markdown"])
             self.assertIn("MUST_KEEP_HOT_ERROR", built["markdown"])
@@ -1036,7 +1127,7 @@ class TestHostEnvProfileAndDualBudget(unittest.TestCase):
                 self.assertIn("alice@example.com", md)
                 self.assertIn("C:\\Python312\\python.exe", md)
                 self.assertIn("GCM_INTERACTIVE=never", md)
-                self.assertIn("首轮反盲扫纪律", md)
+                self.assertIn("会话执行纪律", md)
                 self.assertIn("Never trim Section 3 global pitfall.", md)
             finally:
                 if old_env is None:
@@ -1139,6 +1230,8 @@ class TestHostEnvProfileAndDualBudget(unittest.TestCase):
                 handoff_txt = (ws / ".handoff" / "HANDOFF.md").read_text(encoding="utf-8")
                 self.assertIn("Git 身份（项目局部优先）", handoff_txt)
                 self.assertIn("Corp Dev <dev@corp.com>", handoff_txt)
+                self.assertIn("已写入当前仓库 `.git/config` 生效", handoff_txt)
+                self.assertNotIn("尚未写入本机/仓库 gitconfig", handoff_txt)
 
                 # 3. Reset repo-local override -> falls right back to profile default
                 rc, rst_out = self._run_cli(["git-identity", "reset", "--workspace", str(ws), "--render"])
@@ -1152,6 +1245,73 @@ class TestHostEnvProfileAndDualBudget(unittest.TestCase):
                     os.environ.pop(env_profile.DATA_DIR_ENV_VAR, None)
                 else:
                     os.environ[env_profile.DATA_DIR_ENV_VAR] = old_env
+
+    def test_git_identity_gitconfig_activation_copy(self) -> None:
+        """Profile-only Git identity must warn about explicit `-c` flags; active gitconfig must note no extra flags needed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            prof = env_profile.default_profile()
+            prof["git_identity_default"] = {"name": "mrda233", "email": "2696615958@qq.com"}
+
+            # 1. Profile default NOT present in local or global gitconfig -> MUST require explicit -c
+            res_unwritten = env_profile.resolve_host_env(
+                ws,
+                is_git_repo=True,
+                profile=prof,
+                runtime={"python": {}, "git": {"identity_local": {}, "identity_effective": {}}},
+            )
+            self.assertFalse(res_unwritten["git_identity"]["gitconfig_active"])
+            md_unwritten = env_profile.render_host_env_markdown(res_unwritten)["markdown"]
+            self.assertIn("尚未写入本机/仓库 gitconfig", md_unwritten)
+            self.assertIn("执行 git commit 时必须显式带", md_unwritten)
+            self.assertIn("-c user.name=mrda233 -c user.email=2696615958@qq.com", md_unwritten)
+
+            # 2. Profile default differs from global gitconfig -> still NOT active, MUST require explicit -c
+            res_mismatch = env_profile.resolve_host_env(
+                ws,
+                is_git_repo=True,
+                profile=prof,
+                runtime={
+                    "python": {},
+                    "git": {
+                        "identity_local": {},
+                        "identity_effective": {"name": "Other User", "email": "other@example.com"},
+                    },
+                },
+            )
+            self.assertFalse(res_mismatch["git_identity"]["gitconfig_active"])
+            md_mismatch = env_profile.render_host_env_markdown(res_mismatch)["markdown"]
+            self.assertIn("尚未写入本机/仓库 gitconfig", md_mismatch)
+
+            # 3. Profile default with spaces in name gets properly quoted in -c flags
+            prof_spaced = env_profile.default_profile()
+            prof_spaced["git_identity_default"] = {"name": "Alice Dev", "email": "alice@corp.com"}
+            res_spaced = env_profile.resolve_host_env(
+                ws,
+                is_git_repo=True,
+                profile=prof_spaced,
+                runtime={"python": {}, "git": {"identity_local": {}, "identity_effective": {}}},
+            )
+            md_spaced = env_profile.render_host_env_markdown(res_spaced)["markdown"]
+            self.assertIn('-c user.name="Alice Dev" -c user.email=alice@corp.com', md_spaced)
+
+            # 4. Global gitconfig matches profile default -> active, no extra -c required
+            res_active = env_profile.resolve_host_env(
+                ws,
+                is_git_repo=True,
+                profile=prof,
+                runtime={
+                    "python": {},
+                    "git": {
+                        "identity_local": {},
+                        "identity_effective": {"name": "mrda233", "email": "2696615958@qq.com"},
+                    },
+                },
+            )
+            self.assertTrue(res_active["git_identity"]["gitconfig_active"])
+            md_active = env_profile.render_host_env_markdown(res_active)["markdown"]
+            self.assertIn("无需重复传参", md_active)
+            self.assertNotIn("尚未写入本机/仓库 gitconfig", md_active)
 
     def test_host_env_secret_redaction_and_corrupt_profile_resilience(self) -> None:
         """Embedded URL credentials are redacted and malformed env_profile.json degrades safely."""
